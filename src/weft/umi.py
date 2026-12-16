@@ -1,0 +1,192 @@
+"""Native UMI Consensus-Union Lift & Adaptive PCR Jackpot Defense for WEFT."""
+from __future__ import annotations
+from collections import defaultdict
+from typing import Dict, List, Optional, Tuple
+import math
+import numpy as np
+
+from .core import MEU, local_channel_mdl_branch_test
+
+
+def _hamming1_neighbors(umi: str) -> List[str]:
+    out = []
+    for i, ch in enumerate(umi):
+        for b in "ACGT":
+            if b != ch:
+                out.append(umi[:i] + b + umi[i + 1:])
+    return out
+
+
+def _paths_compatible(p1: Tuple[int, ...], p2: Tuple[int, ...]) -> bool:
+    """Two DAG subpaths are compatible iff on their overlapping node-index span [lo, hi],
+    they visit the exact same ordered sequence of nodes (no mutually exclusive alternative exons)."""
+    if not p1 or not p2:
+        return True
+    lo = max(p1[0], p2[0])
+    hi = min(p1[-1], p2[-1])
+    if lo > hi:
+        # Disjoint spans along the same molecule (e.g. R1 and R2 fragments from one UMI): compatible!
+        return True
+    s1 = tuple(x for x in p1 if lo <= x <= hi)
+    s2 = tuple(x for x in p2 if lo <= x <= hi)
+    return s1 == s2
+
+
+def umi_consensus_union(
+    raw_reads: List[dict],
+    umi_len: int = 8,
+    eps_umi: float = 0.005,
+    phi_disp: float = 0.05,
+) -> Tuple[List[MEU], dict]:
+    """Collapse UMI-tagged PCR copies into Molecule Evidence Units (MEUs).
+
+    1. Group raw reads by `(cell_id, umi)`.
+    2. Merge a Hamming-1 satellite UMI `u_s` into a higher-count parent UMI `u_p` iff:
+       (a) `u_s` fails local channel-MDL against `u_p` (`eps_eff = eps_umi`), AND
+       (b) the consensus path of `u_s` is DAG-compatible with `u_p` (prevents chimeric merging
+           of mutually exclusive exons!).
+    3. Within each surviving UMI cluster, select the highest-weight mutually compatible path
+       union (stitching overlapping compatible PCR fragments without fabricating illegal edges).
+    4. Apply exact birthday-collision multiplicity correction `w = -ln(1 - f) / f`.
+    """
+    by_cell: Dict[int, Dict[str, List[dict]]] = defaultdict(lambda: defaultdict(list))
+    for r in raw_reads:
+        by_cell[int(r.get("cell_id", 0))][str(r["umi"])].append(r)
+
+    umi_space = float(4 ** min(umi_len, 12))
+    meus: List[MEU] = []
+    n_raw_umis = 0
+    n_merged = 0
+    n_final_mols = 0
+
+    def _cluster_dominant_path(reads: List[dict]) -> Tuple[int, ...]:
+        counts: Dict[Tuple[int, ...], int] = defaultdict(int)
+        for r in reads:
+            p = tuple(r["path"])
+            if p:
+                counts[p] += 1
+        if not counts:
+            return ()
+        return max(counts.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+
+    for cid, umap in by_cell.items():
+        n_raw_umis += len(umap)
+        umi_counts = {u: len(rs) for u, rs in umap.items()}
+        umi_dom_path = {u: _cluster_dominant_path(rs) for u, rs in umap.items()}
+        sorted_umis = sorted(umi_counts.keys(), key=lambda u: (-umi_counts[u], u))
+
+        parent_of: Dict[str, str] = {}
+        active_parents: Dict[str, List[dict]] = {}
+        for u in sorted_umis:
+            cu = umi_counts[u]
+            pu = umi_dom_path[u]
+            best_p = None
+            best_cp = 0
+            for nb in _hamming1_neighbors(u):
+                if nb in active_parents:
+                    cp = umi_counts[nb]
+                    if cp > cu and cp > best_cp and _paths_compatible(pu, umi_dom_path[nb]):
+                        is_real, _ = local_channel_mdl_branch_test(
+                            c_minor=float(cu),
+                            c_parent=float(cp + cu),
+                            eps_eff=max(eps_umi, 1e-4),
+                            phi_disp=phi_disp,
+                            n_branches=3 * umi_len,
+                            n_tests=max(len(umap), 1),
+                        )
+                        if not is_real:
+                            best_p = nb
+                            best_cp = cp
+            if best_p is not None:
+                parent_of[u] = best_p
+                active_parents[best_p].extend(umap[u])
+                n_merged += 1
+            else:
+                active_parents[u] = list(umap[u])
+
+        M_obs = len(active_parents)
+        n_final_mols += M_obs
+        f_occ = min(M_obs / max(umi_space, 1.0), 0.99)
+        w_mult = (-math.log(1.0 - f_occ) / f_occ) if f_occ > 1e-6 else 1.0
+
+        for u, reads in active_parents.items():
+            # Keep only reads compatible with the cluster's dominant path before taking union
+            dom_p = _cluster_dominant_path(reads)
+            if not dom_p:
+                continue
+            compat_reads = [r for r in reads if _paths_compatible(tuple(r["path"]), dom_p)]
+            if not compat_reads:
+                compat_reads = reads
+            # Stitch compatible overlapping segments (guaranteed no conflicting alternative exons!)
+            union_nodes: set[int] = set()
+            for r in compat_reads:
+                for node in r["path"]:
+                    union_nodes.add(int(node))
+            stitched = tuple(sorted(union_nodes))
+            n_copies = len(compat_reads)
+            base_err = float(np.median([r.get("err_rate", 0.005) for r in compat_reads]))
+            eff_err = max(1e-6, base_err ** min(n_copies, 3))
+            meus.append(MEU(path=stitched, weight=w_mult, cell_id=cid, err_rate=eff_err))
+
+    stats = {
+        "n_raw_reads": len(raw_reads),
+        "n_raw_umis": n_raw_umis,
+        "n_merged_satellites": n_merged,
+        "n_final_molecules": n_final_mols,
+    }
+    return meus, stats
+
+
+def deduplicate_bulk_jackpots(meus: List[MEU]) -> List[MEU]:
+    """Smooth, strictly monotone concave shrinkage for single-coordinate PCR duplicate spikes.
+
+    For every coordinate-tagged MEU with per-coordinate count c, computes the locus median
+    coordinate multiplicity m_med and applies the strictly monotone concave map:
+        w_eff(c) = c                      if c <= tau
+        w_eff(c) = tau + ln(1 + c - tau)  if c > tau,   where tau = max(5 * m_med, 10.0).
+
+    Properties:
+    - Strictly monotone increasing for all c > 0 (zero non-monotone cliffs).
+    - Preserves identical-endpoint full-length reads verbatim (since m_med == c => c <= 5 * m_med).
+    - Smoothly attenuates extreme single-coordinate PCR jackpot clones on deep loci.
+    """
+    if not meus:
+        return []
+
+    coord_meus: List[MEU] = []
+    pass_through: List[MEU] = []
+    for m in meus:
+        if m.start_bp == 0 and m.end_bp == 0:
+            pass_through.append(m)
+        else:
+            coord_meus.append(m)
+
+    if not coord_meus:
+        return list(pass_through)
+
+    coord_totals: Dict[Tuple[Tuple[int, ...], Optional[Tuple[int, ...]], int, int, int], float] = defaultdict(float)
+    coord_rep: Dict[Tuple[Tuple[int, ...], Optional[Tuple[int, ...]], int, int, int], MEU] = {}
+    for m in coord_meus:
+        key = (m.path, m.mate_path, m.start_bp, m.end_bp, m.cell_id)
+        coord_totals[key] += m.weight
+        if key not in coord_rep:
+            coord_rep[key] = m
+
+    depths = sorted(coord_totals.values())
+    med_d = float(depths[len(depths) // 2]) if depths else 1.0
+    tau = max(5.0 * med_d, 10.0)
+
+    out: List[MEU] = list(pass_through)
+    for key, c in coord_totals.items():
+        w_eff = c if c <= tau else (tau + math.log1p(c - tau))
+        rep = coord_rep[key]
+        out.append(MEU(
+            path=rep.path,
+            mate_path=rep.mate_path,
+            weight=float(w_eff),
+            cell_id=rep.cell_id,
+            start_bp=rep.start_bp,
+            end_bp=rep.end_bp,
+            err_rate=rep.err_rate,
+        ))
+    return out

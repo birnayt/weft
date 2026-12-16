@@ -1,0 +1,610 @@
+"""Regression tests for safety, null calibration, quantification, phasing, and C++/Python parity."""
+from __future__ import annotations
+import os
+import tempfile
+import numpy as np
+import pysam
+import pytest
+
+import weft
+from weft import (
+    MEU, SegmentDAG, solve_locus, solve_locus_cpp, solve_locus_python,
+    umi_consensus_union, deduplicate_bulk_jackpots, assemble_reference, assemble_denovo,
+)
+from weft.cli import main as cli_main
+from weft.cross_cell import refine_unphased_bridges_cross_cell
+
+
+def _dag(n_nodes, lengths, edges, starts, ends, **kw):
+    adj = {i: [] for i in range(n_nodes)}
+    in_adj = {i: [] for i in range(n_nodes)}
+    for u, v in edges:
+        adj[u].append(v)
+        in_adj[v].append(u)
+    return SegmentDAG(
+        n_nodes=n_nodes,
+        lengths=np.array(lengths, dtype=float),
+        edges=adj,
+        in_edges=in_adj,
+        start_nodes=set(starts),
+        end_nodes=set(ends),
+        locus_len_bp=float(sum(lengths)),
+        **kw,
+    )
+
+
+def test_cpp_bounds_validation_and_non_topological_dag():
+    """Invalid node indices, empty paths, mismatched lengths, and cycles raise ValueError (never segfault);
+    non-topological DAGs are canonically reordered and solved cleanly."""
+    d = _dag(3, [200, 200, 200], [(0, 1), (1, 2)], {0}, {2})
+    with pytest.raises(ValueError):
+        solve_locus_cpp(d, [MEU(path=())])
+    with pytest.raises(ValueError):
+        solve_locus_cpp(d, [MEU(path=(0, 3))])
+    with pytest.raises(ValueError):
+        solve_locus_cpp(d, [MEU(path=(-5, 1))])
+    with pytest.raises(ValueError):
+        solve_locus_cpp(d, [MEU(path=(0, 999999))])
+    bad_len = SegmentDAG(n_nodes=5, lengths=np.array([200.0]), edges={0: [1]}, in_edges={1: [0]}, start_nodes={0}, end_nodes={1})
+    with pytest.raises(ValueError):
+        solve_locus_cpp(bad_len, [MEU(path=(0, 1))])
+    cyclic = _dag(3, [200, 200, 200], [(0, 1), (1, 2), (2, 0)], {0}, {2})
+    with pytest.raises(ValueError):
+        solve_locus_cpp(cyclic, [MEU(path=(0, 1, 2), weight=20.0)])
+
+    # Non-topological DAG: 1 -> 0 -> 2
+    nt = _dag(3, [200, 200, 200], [(1, 0), (0, 2)], {1}, {2})
+    sol_c = solve_locus_cpp(nt, [MEU(path=(1, 0, 2), weight=50.0)])
+    sol_p = solve_locus_python(nt, [MEU(path=(1, 0, 2), weight=50.0)])
+    assert sol_c.paths == [(1, 0, 2)]
+    assert sol_p.paths == [(1, 0, 2)]
+
+
+def test_full_length_identical_reads_and_quantification_ratio():
+    """Identical-endpoint full-length spliced reads are preserved (not collapsed to 1),
+    and 2000:200 isoform ratios stay accurate instead of saturating to 10:10."""
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "fl.bam")
+        ref = os.path.join(td, "ref.fa")
+        gtf = os.path.join(td, "out.gtf")
+        seq = list("A" * 3000)
+        for d in (300, 800):
+            seq[d:d + 2] = list("GT")
+        for a in (600, 1200):
+            seq[a - 2:a] = list("AG")
+        with open(ref, "w") as f:
+            f.write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(ref)
+
+        header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        u = bam + ".u.bam"
+        with pysam.AlignmentFile(u, "wb", header=header) as out:
+            # 200 identical full-length Isoform A reads (exact same start=100, end=1500!)
+            for i in range(200):
+                a = pysam.AlignedSegment()
+                a.query_name = f"flA_{i}"
+                a.query_sequence = "A" * 700
+                a.flag = 0
+                a.reference_id = 0
+                a.reference_start = 100
+                a.mapping_quality = 60
+                a.cigar = [(0, 200), (3, 300), (0, 200), (3, 400), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 700)
+                a.set_tag("XS", "+")
+                a.set_tag("NM", 0)
+                out.write(a)
+            # 20 identical full-length Isoform B reads (10:1 ratio!)
+            for i in range(20):
+                a = pysam.AlignedSegment()
+                a.query_name = f"flB_{i}"
+                a.query_sequence = "A" * 500
+                a.flag = 0
+                a.reference_id = 0
+                a.reference_start = 100
+                a.mapping_quality = 60
+                a.cigar = [(0, 200), (3, 900), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 500)
+                a.set_tag("XS", "+")
+                a.set_tag("NM", 0)
+                out.write(a)
+        pysam.sort("-o", bam, u)
+        pysam.index(bam)
+        os.remove(u)
+
+        txs = assemble_reference(bam, gtf, ref_fasta=ref)
+        assert len(txs) == 2
+        ab_by_nex = {len(t.exons): t.abundance for t in txs}
+        ratio = ab_by_nex[3] / max(ab_by_nex[2], 1e-6)
+        assert 5.0 <= ratio <= 18.0, f"Expected ~10:1 abundance ratio, got {ratio:.2f}"
+
+
+def test_unstranded_spliced_bam_without_xs_or_ref():
+    """Spliced BAM with no XS/ts tags and ref_fasta=None (default STAR output) assembles cleanly."""
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "star_no_xs.bam")
+        gtf = os.path.join(td, "out.gtf")
+        header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+        u = bam + ".u.bam"
+        with pysam.AlignmentFile(u, "wb", header=header) as out:
+            for i in range(25):
+                off = i % 8
+                a = pysam.AlignedSegment()
+                a.query_name = f"r_{i}"
+                a.query_sequence = "A" * (400 - off)
+                a.flag = 0 if (i % 2 == 0) else 16
+                a.reference_id = 0
+                a.reference_start = 200 + off
+                a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 500), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                a.set_tag("NM", 0)
+                out.write(a)
+        pysam.sort("-o", bam, u)
+        pysam.index(bam)
+        os.remove(u)
+
+        txs = assemble_reference(bam, gtf, ref_fasta=None)
+        assert len(txs) == 1
+        assert len(txs[0].exons) == 2
+        assert txs[0].strand == "."
+
+
+def test_unspliced_background_null_1x_2x_5x():
+    """Pure uniform unspliced background at 1x, 2x, 5x on a 1 Mb genome emits 0 false transcripts."""
+    rng = np.random.default_rng(1234)
+    genome_len = 1_000_000
+    for depth in (1, 2, 5):
+        n_reads = int(depth * genome_len / 150)
+        with tempfile.TemporaryDirectory() as td:
+            bam = os.path.join(td, f"bg_{depth}x.bam")
+            gtf = os.path.join(td, f"bg_{depth}x.gtf")
+            header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": genome_len}]}
+            u = bam + ".u.bam"
+            starts = np.sort(rng.integers(0, genome_len - 150, size=n_reads))
+            with pysam.AlignmentFile(u, "wb", header=header) as out:
+                for i, st in enumerate(starts):
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"bg_{i}"
+                    a.query_sequence = "A" * 150
+                    a.flag = 0 if (i & 1) == 0 else 16
+                    a.reference_id = 0
+                    a.reference_start = int(st)
+                    a.mapping_quality = 60
+                    a.cigar = [(0, 150)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+                    a.set_tag("NM", 0)
+                    out.write(a)
+            pysam.sort("-o", bam, u)
+            pysam.index(bam)
+            os.remove(u)
+            txs = assemble_reference(bam, gtf, ref_fasta=None)
+            assert len(txs) == 0, f"Expected 0 false transcripts at {depth}x uniform background, got {len(txs)}"
+
+
+def test_bridge_shared_flanking_mate_does_not_certify_and_cross_cell_3iso():
+    """A mate pair touching only shared flanking exons (0,6) carries Z_phase^2=0 and must NOT certify bridge 3;
+    cross-cell NNLS recovers all 3 isoforms across a 2x2 bridge instead of dropping the 3rd."""
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (3, 5), (4, 6), (5, 6)]
+    d = _dag(7, [250, 200, 200, 1500, 200, 200, 250], edges, {0}, {6}, eps_hat=0.005)
+    meus_base = [MEU(path=(0, 1, 3)), MEU(path=(3, 4, 6)), MEU(path=(0, 2, 3)), MEU(path=(3, 5, 6))] * 50
+    # Add shared-flank mate (0,) + (6,) and one-sided mate (1,3) + (6,) -> ZERO phasing information!
+    meus_shared = meus_base + [MEU(path=(0,), mate_path=(6,), weight=5.0), MEU(path=(1, 3), mate_path=(6,), weight=5.0)]
+    sol = solve_locus(d, meus_shared, enable_cross_cell=False)
+    assert 3 in sol.unphased_bridges
+
+    # 3-isoform cross-cell mixture across bridge 3: (0,1,3,4,6), (0,1,3,5,6), (0,2,3,5,6)
+    # Row 0 (pre=(0,1,3)) splits 60/40 between suf 4 and suf 5; Row 1 (pre=(0,2,3)) goes 100% to suf 5!
+    meus_3 = []
+    for cid, p_row0 in enumerate(np.linspace(0.05, 0.95, 25)):
+        n_14 = int(round(100 * p_row0 * 0.6))
+        n_15 = int(round(100 * p_row0 * 0.4))
+        n_25 = int(round(100 * (1.0 - p_row0)))
+        meus_3 += [MEU(path=(0, 1, 3), cell_id=cid), MEU(path=(3, 4, 6), cell_id=cid)] * n_14
+        meus_3 += [MEU(path=(0, 1, 3), cell_id=cid), MEU(path=(3, 5, 6), cell_id=cid)] * n_15
+        meus_3 += [MEU(path=(0, 2, 3), cell_id=cid), MEU(path=(3, 5, 6), cell_id=cid)] * n_25
+    sol3 = solve_locus(d, meus_3, enable_cross_cell=True)
+    assert set(sol3.paths) == {(0, 1, 3, 4, 6), (0, 1, 3, 5, 6), (0, 2, 3, 5, 6)}
+    assert sol3.unphased_bridges == []
+
+
+def test_umi_incompatible_satellite_never_creates_chimera():
+    """Hamming-1 satellite UMI on mutually exclusive exon (0,2,3) must NOT merge into (0,1,3) -> illegal (0,1,2,3)."""
+    raw = [
+        {"umi": "AAAAAAAA", "path": (0, 1, 3), "cell_id": 0},
+        {"umi": "AAAAAAAA", "path": (0, 1, 3), "cell_id": 0},
+        {"umi": "AAAAAAAA", "path": (0, 1, 3), "cell_id": 0},
+        {"umi": "AAAAAAAC", "path": (0, 2, 3), "cell_id": 0},
+    ]
+    meus, _ = umi_consensus_union(raw, umi_len=8, eps_umi=0.005)
+    paths = {m.path for m in meus}
+    assert (0, 1, 2, 3) not in paths
+    assert (0, 1, 3) in paths and (0, 2, 3) in paths
+
+
+def test_denovo_short_tx_in_long_read_mix_and_input_validation():
+    """Short 300 bp transcripts survive in a 300 bp + 1500 bp mix; missing FASTQ & mismatched R1/R2 raise clean errors."""
+    rng = np.random.default_rng(314)
+    bases = np.array(list("ACGT"))
+    s_short = "".join(rng.choice(bases, size=300))
+    s_long = "".join(rng.choice(bases, size=1500))
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "mix.fq")
+        out_fa = os.path.join(td, "out.fa")
+        with open(fq, "w") as f:
+            rid = 0
+            for _ in range(40):
+                f.write(f"@s{rid}\n{s_short}\n+\n{'I'*300}\n"); rid += 1
+            for _ in range(60):
+                f.write(f"@l{rid}\n{s_long}\n+\n{'I'*1500}\n"); rid += 1
+        res = assemble_denovo(fq, out_fa, threads=4, stranded="forward")
+        assert res.n_transcripts == 2
+
+        with pytest.raises(FileNotFoundError):
+            assemble_denovo(os.path.join(td, "does_not_exist.fq"), out_fa)
+
+        fq2 = os.path.join(td, "short_r2.fq")
+        with open(fq2, "w") as f:
+            f.write(f"@r0\n{s_short}\n+\n{'I'*300}\n")
+        with pytest.raises(ValueError):
+            assemble_denovo(fq, out_fa, r2_paths=fq2)
+
+        # CLI validation: --out-fasta without --ref returns non-zero!
+        rc = cli_main(["assemble", "--bam", fq, "-o", os.path.join(td, "x.gtf"), "--out-fasta", out_fa])
+        assert rc != 0
+
+
+def test_lam0_normalization_and_300_random_dags_cpp_python_parity():
+    """Verify normalized lam0 on dense 30-node chain, >32-isoform star DAG, n_nodes>128 DAG,
+    and 300 random DAGs match 100% identically between C++20 and Python reference."""
+    # 1. 30-node linear chain with locus_len_bp=600 (previously sum_lam0=10.0 caused paths=[])
+    d30 = _dag(30, [200] * 30, [(i, i + 1) for i in range(29)], {0}, {29})
+    d30.locus_len_bp = 600.0
+    m30 = [MEU(path=(i, i + 1), weight=10.0) for i in range(29)]
+    s30_c = solve_locus_cpp(d30, m30)
+    s30_p = solve_locus_python(d30, m30)
+    assert len(s30_c.paths) == 1 and s30_c.paths == s30_p.paths
+
+    # 2. >32-isoform star DAG (40 isoforms — previously C++ truncated at 32!)
+    edges40 = [(0, i) for i in range(1, 41)] + [(i, 41) for i in range(1, 41)]
+    d40 = _dag(42, [200] * 42, edges40, {0}, {41})
+    m40 = [MEU(path=(0, i, 41), weight=25.0) for i in range(1, 41)]
+    s40_c = solve_locus_cpp(d40, m40)
+    s40_p = solve_locus_python(d40, m40)
+    assert len(s40_c.paths) == 40 and set(s40_c.paths) == set(s40_p.paths)
+
+    # 3. n_nodes > 128 DAG (previously C++ cap=3 dropped an isoform!)
+    e140 = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 5), (5, 6), (5, 7), (6, 8), (7, 8)] + [(i, i + 1) for i in range(8, 139)]
+    d140 = _dag(140, [200] * 140, e140, {0}, {139})
+    m140 = (
+        [MEU(path=(0, 1, 3, 4, 5, 6, 8), weight=120.0), MEU(path=(0, 2, 3, 4, 5, 7, 8), weight=120.0)]
+        + [MEU(path=(i, i + 1), weight=80.0) for i in range(8, 139)]
+    )
+    s140_c = solve_locus_cpp(d140, m140)
+    s140_p = solve_locus_python(d140, m140)
+    assert len(s140_c.paths) == 2 and set(s140_c.paths) == set(s140_p.paths)
+
+    # 4. 300 random DAGs exact-set C++20 vs Python parity fuzz test!
+    rng = np.random.default_rng(202604)
+    for trial in range(300):
+        n = int(rng.integers(3, 14))
+        lens = rng.uniform(80.0, 400.0, size=n)
+        edges = []
+        for u in range(n - 1):
+            # Ensure connected DAG
+            v_main = u + 1
+            edges.append((u, v_main))
+            for v in range(u + 2, min(n, u + 5)):
+                if rng.random() < 0.35:
+                    edges.append((u, v))
+        d_r = _dag(n, lens, edges, {0}, {n - 1}, eps_hat=0.005, phi_disp=0.05)
+        # Generate 1-3 random valid s->t paths and sample subpaths
+        meus = []
+        n_iso = int(rng.integers(1, 4))
+        for _ in range(n_iso):
+            p = [0]
+            while p[-1] != n - 1:
+                outs = d_r.edges[p[-1]]
+                p.append(int(outs[int(rng.integers(0, len(outs)))]))
+            p = tuple(p)
+            cnt = int(rng.integers(10, 60))
+            for _r in range(cnt):
+                if len(p) <= 2 or rng.random() < 0.3:
+                    meus.append(MEU(path=p, weight=1.0))
+                else:
+                    L_sub = int(rng.integers(2, min(len(p), 5) + 1))
+                    st = int(rng.integers(0, len(p) - L_sub + 1))
+                    meus.append(MEU(path=p[st:st + L_sub], weight=1.0))
+        sc = solve_locus_cpp(d_r, meus)
+        sp = solve_locus_python(d_r, meus)
+        assert sc.paths == sp.paths, f"Trial {trial}: C++ {sc.paths} != Python {sp.paths}"
+        assert np.allclose(sc.abundances, sp.abundances, rtol=1e-4, atol=1e-4), f"Trial {trial} abund mismatch"
+        assert sc.unphased_bridges == sp.unphased_bridges, f"Trial {trial} unphased mismatch"
+
+
+def test_80_equal_isoform_star_and_60x_long_read_denovo():
+    """80 equally-expressed isoforms on a shared repeat star recover all 80 (never pruned by sibling dilution),
+    and 60x 1.5-kb 1%-error de novo long reads recover >= 95/100 transcripts via Bloom-aware spectrum eps_hat."""
+    edges80 = [(0, i) for i in range(1, 81)] + [(i, 81) for i in range(1, 81)]
+    d80 = _dag(82, [200] * 82, edges80, {0}, {81})
+    m80 = [MEU(path=(0, i, 81), weight=40.0) for i in range(1, 81)]
+    s80_c = solve_locus_cpp(d80, m80)
+    s80_p = solve_locus_python(d80, m80)
+    assert len(s80_c.paths) == 80 and set(s80_c.paths) == set(s80_p.paths)
+
+    rng = np.random.default_rng(7)
+    bases = np.array(list("ACGT"))
+    txs = ["".join(rng.choice(bases, size=1500)) for _ in range(100)]
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "lr60.fq")
+        fa = os.path.join(td, "out.fa")
+        with open(fq, "w") as f:
+            rid = 0
+            for seq in txs:
+                for _ in range(60):
+                    arr = list(seq)
+                    for idx_b in range(len(arr)):
+                        if rng.random() < 0.01:
+                            arr[idx_b] = "ACGT"[("ACGT".index(arr[idx_b]) + int(rng.integers(1, 4))) % 4]
+                    f.write(f"@r{rid}\n{''.join(arr)}\n+\n{'I'*len(arr)}\n")
+                    rid += 1
+        res = assemble_denovo(fq, fa, threads=4, stranded="forward")
+        assert res.n_transcripts >= 95, f"Expected >=95/100 at 60x 1% error, got {res.n_transcripts} (eps={res.eps_hat})"
+
+
+def test_multiseed_random_dag_parity_including_low_weight_branches():
+    """Verify exact C++/Python parity across 300 extra random DAGs with unbalanced low-weight branches."""
+    for seed in (0, 1, 2026):
+        rng = np.random.default_rng(seed)
+        for trial in range(100):
+            n = int(rng.integers(4, 15))
+            lens = rng.uniform(60.0, 350.0, size=n)
+            edges = [(u, u + 1) for u in range(n - 1)]
+            for u in range(n - 1):
+                for v in range(u + 2, min(n, u + 6)):
+                    if rng.random() < 0.4:
+                        edges.append((u, v))
+            d_r = _dag(n, lens, edges, {0}, {n - 1}, eps_hat=0.005, phi_disp=0.05)
+            meus = []
+            for _ in range(int(rng.integers(2, 6))):
+                p = [0]
+                while p[-1] != n - 1:
+                    outs = d_r.edges[p[-1]]
+                    p.append(int(outs[int(rng.integers(0, len(outs)))]))
+                p = tuple(p)
+                w_iso = float(rng.choice([1.0, 2.0, 5.0, 20.0, 50.0]))
+                meus.append(MEU(path=p, weight=w_iso))
+                for _sub in range(int(rng.integers(1, 4))):
+                    if len(p) >= 3:
+                        st = int(rng.integers(0, len(p) - 1))
+                        meus.append(MEU(path=p[st:st + 2], weight=float(rng.integers(1, 8))))
+            sc = solve_locus_cpp(d_r, meus)
+            sp = solve_locus_python(d_r, meus)
+            assert sc.paths == sp.paths, f"seed={seed} trial={trial}: C++ {sc.paths} != Py {sp.paths}"
+            assert np.allclose(sc.abundances, sp.abundances, rtol=1e-4, atol=1e-4), f"seed={seed} trial={trial} abund"
+
+
+def test_native_bam_vs_pysam_parity():
+    """Verify the native C++20/OpenMP BGZF/BAM front-end matches the pysam fallback on a multi-isoform BAM."""
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "par.bam")
+        ref = os.path.join(td, "ref.fa")
+        gtf_c = os.path.join(td, "cpp.gtf")
+        gtf_p = os.path.join(td, "py.gtf")
+        seq = list("A" * 3000)
+        for d in (300, 800):
+            seq[d:d + 2] = list("GT")
+        for a in (600, 1200):
+            seq[a - 2:a] = list("AG")
+        with open(ref, "w") as f:
+            f.write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(ref)
+
+        header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        u = bam + ".u.bam"
+        with pysam.AlignmentFile(u, "wb", header=header) as out:
+            for i in range(30):
+                off = i % 10
+                a = pysam.AlignedSegment()
+                a.query_name = f"A_{i}"
+                a.query_sequence = "A" * (700 - off)
+                a.flag = 0
+                a.reference_id = 0
+                a.reference_start = 100 + off
+                a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (700 - off))
+                a.set_tag("XS", "+")
+                a.set_tag("NM", 0)
+                out.write(a)
+            for i in range(15):
+                off = i % 10
+                a = pysam.AlignedSegment()
+                a.query_name = f"B_{i}"
+                a.query_sequence = "A" * (500 - off)
+                a.flag = 0
+                a.reference_id = 0
+                a.reference_start = 100 + off
+                a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 900), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (500 - off))
+                a.set_tag("XS", "+")
+                a.set_tag("NM", 0)
+                out.write(a)
+        pysam.sort("-o", bam, u)
+        pysam.index(bam)
+        os.remove(u)
+
+        tx_c = assemble_reference(bam, gtf_c, ref_fasta=ref, backend="cpp")
+        tx_p = assemble_reference(bam, gtf_p, ref_fasta=ref, backend="python")
+        ic_c = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in tx_c}
+        ic_p = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in tx_p}
+        assert ic_c == ic_p and len(ic_c) == 2
+
+
+def test_monotone_bulk_duplicate_shrinkage():
+    """Smooth monotone shrinkage: increasing identical-coordinate counts NEVER causes a skipping isoform to disappear!"""
+    from weft.umi import deduplicate_bulk_jackpots
+    weights = []
+    for n_dup in (3, 6, 10, 11, 20, 100, 1000):
+        meus = [MEU(path=(0, 1, 2), weight=1.0, start_bp=100 + i, end_bp=400 + i) for i in range(40)]
+        meus += [MEU(path=(0, 2), weight=1.0, start_bp=100, end_bp=400) for _ in range(n_dup)]
+        out = deduplicate_bulk_jackpots(meus)
+        w_skip = sum(m.weight for m in out if m.path == (0, 2))
+        weights.append(w_skip)
+    for i in range(len(weights) - 1):
+        assert weights[i] <= weights[i + 1], f"Non-monotone duplicate shrinkage: {weights}"
+    assert weights[-1] >= 10.0
+
+
+def test_truncated_and_malformed_bam_raise_cleanly():
+    """Truncated BAM, huge n_ref header, and uint32 block_size=0xFFFFFFFF overflow raise OSError without crashing."""
+    import gzip, struct
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "ok.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
+            for i in range(20):
+                a = pysam.AlignedSegment()
+                a.query_name = f"r{i}"; a.query_sequence = "A" * 200; a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + i; a.mapping_quality = 60; a.cigar = [(0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 200); out.write(a)
+        raw = open(bam, "rb").read()
+        trunc = os.path.join(td, "trunc.bam")
+        open(trunc, "wb").write(raw[:len(raw) // 2])
+        with pytest.raises(OSError):
+            assemble_reference(trunc, os.path.join(td, "t.gtf"), backend="cpp")
+
+        ovf = os.path.join(td, "ovf.bam")
+        with gzip.open(ovf, "wb") as gz:
+            gz.write(b"BAM\x01" + struct.pack("<IiI", 0, 1, 5) + b"chr1\x00" + struct.pack("<I", 1000))
+            gz.write(struct.pack("<I", 0xFFFFFFFF) + b"A" * 20000)
+        with pytest.raises(OSError):
+            assemble_reference(ovf, os.path.join(td, "o.gtf"), backend="cpp")
+
+        h_nref = os.path.join(td, "huge.bam")
+        with gzip.open(h_nref, "wb") as gz:
+            gz.write(b"BAM\x01" + struct.pack("<Ii", 0, 1500000000))
+        with pytest.raises(OSError):
+            assemble_reference(h_nref, os.path.join(td, "h.gtf"), backend="cpp")
+
+
+def test_bam_xs_z_tag_preserved_and_denovo_1x_gap_bridge():
+    """XS:Z:+ string strand tag is preserved by native C++ BAM reader, and de novo 1x gap bridge stitches single-read dips."""
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "xsz.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        u = bam + ".u.bam"
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(20):
+                a = pysam.AlignedSegment()
+                a.query_name = f"r{i}"; off = i % 5; a.query_sequence = "A" * (400 - off); a.flag = 0; a.reference_id = 0; a.reference_start = 100 + off; a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 300), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                a.set_tag("XS", "+", value_type="Z")
+                out.write(a)
+        pysam.sort("-o", bam, u); os.remove(u)
+        tx_c = assemble_reference(bam, os.path.join(td, "c.gtf"), backend="cpp")
+        tx_p = assemble_reference(bam, os.path.join(td, "p.gtf"), backend="python")
+        assert len(tx_c) == 1 and tx_c[0].strand == "+"
+        assert tx_c[0].strand == tx_p[0].strand and tx_c[0].exons == tx_p[0].exons
+
+        # De novo 1x single-read gap bridge test (1.2 kb transcript, 30x depth, 40-bp interior dip covered by 1 read!)
+        rng = np.random.default_rng(123)
+        seq = "".join(rng.choice(list("ACGT"), size=1200))
+        fq = os.path.join(td, "gap.fq")
+        fa = os.path.join(td, "gap.fa")
+        with open(fq, "w") as f:
+            rid = 0
+            for _ in range(120):
+                st = int(rng.integers(0, 600 - 150 + 1))
+                f.write(f"@L{rid}\n{seq[st:st+150]}\n+\n{'I'*150}\n"); rid += 1
+                st2 = int(rng.integers(620, 1200 - 150 + 1))
+                f.write(f"@R{rid}\n{seq[st2:st2+150]}\n+\n{'I'*150}\n"); rid += 1
+            f.write(f"@BRIDGE1\n{seq[530:680]}\n+\n{'I'*150}\n")
+            f.write(f"@BRIDGE2\n{seq[532:682]}\n+\n{'I'*150}\n")
+        res = assemble_denovo(fq, fa, threads=2, stranded="forward")
+        assert res.n_transcripts == 1, f"Expected 1 stitched transcript across 1x gap, got {res.n_transcripts}"
+
+
+def test_bam_and_sam_identical_output():
+    """BAM and SAM inputs route through the exact same unified C++20 front-end with identical output."""
+    with tempfile.TemporaryDirectory() as td:
+        bam = os.path.join(td, "in.bam")
+        sam = os.path.join(td, "in.sam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+        u = bam + ".u.bam"
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(25):
+                off = i % 6
+                a = pysam.AlignedSegment()
+                a.query_name = f"A{i}"; a.query_sequence = "A" * (600 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (600 - off))
+                a.set_tag("XS", "+")
+                out.write(a)
+            for i in range(12):
+                off = i % 6
+                a = pysam.AlignedSegment()
+                a.query_name = f"B{i}"; a.query_sequence = "A" * (400 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 900), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                a.set_tag("XS", "+")
+                out.write(a)
+        pysam.sort("-o", bam, u); os.remove(u)
+        with pysam.AlignmentFile(bam, "rb") as fin, pysam.AlignmentFile(sam, "w", header=fin.header) as fout:
+            for aln in fin:
+                fout.write(aln)
+        tb = assemble_reference(bam, os.path.join(td, "b.gtf"))
+        ts_o = assemble_reference(sam, os.path.join(td, "s.gtf"))
+        assert [(t.chrom, t.strand, t.exons, round(t.abundance, 4)) for t in tb] == [
+            (t.chrom, t.strand, t.exons, round(t.abundance, 4)) for t in ts_o
+        ]
+
+
+def test_single_read_chimera_does_not_fuse_and_umi_tagged_parity():
+    """1 chimeric read between two unrelated transcripts NEVER fuses them; unique UB-tagged BAM matches untagged BAM."""
+    rng = np.random.default_rng(77)
+    s1 = "".join(rng.choice(list("ACGT"), size=1000))
+    s2 = "".join(rng.choice(list("ACGT"), size=1000))
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "chim.fq")
+        fa = os.path.join(td, "chim.fa")
+        with open(fq, "w") as f:
+            rid = 0
+            for seq in (s1, s2):
+                for _ in range(150):
+                    st = int(rng.integers(0, 1000 - 150 + 1))
+                    f.write(f"@r{rid}\n{seq[st:st+150]}\n+\n{'I'*150}\n"); rid += 1
+            # 1 single chimeric read gluing last 75 bp of s1 to first 75 bp of s2
+            f.write(f"@CHIM\n{s1[-75:] + s2[:75]}\n+\n{'I'*150}\n")
+        res = assemble_denovo(fq, fa, threads=2, stranded="forward")
+        assert res.n_transcripts == 2, f"Single chimeric read fused transcripts! Got {res.n_transcripts}"
+
+        # Unique UB-tagged BAM with use_umi=True must produce IDENTICAL structures to untagged BAM!
+        bam_u = os.path.join(td, "untagged.bam")
+        bam_t = os.path.join(td, "tagged.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+        for path_b, add_ub in ((bam_u, False), (bam_t, True)):
+            u = path_b + ".u.bam"
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                bases = "ACGT"
+                for i in range(30):
+                    off = i % 6
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"r{i}"; a.query_sequence = "A" * (600 - off); a.flag = 0; a.reference_id = 0
+                    a.reference_start = 100 + off; a.mapping_quality = 60
+                    a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 200)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (600 - off))
+                    a.set_tag("XS", "+")
+                    if add_ub:
+                        # Unique 10-bp UMI with Hamming distance >= 3 between molecules
+                        u_seq = "".join(bases[(i // (4 ** d)) % 4] for d in range(5)) * 2
+                        a.set_tag("UB", u_seq)
+                        a.set_tag("CB", "CELL1")
+                    out.write(a)
+            pysam.sort("-o", path_b, u); os.remove(u)
+        tu = assemble_reference(bam_u, os.path.join(td, "u.gtf"), use_umi=False)
+        tt = assemble_reference(bam_t, os.path.join(td, "t.gtf"), use_umi=True)
+        assert [(t.chrom, t.strand, t.exons) for t in tu] == [(t.chrom, t.strand, t.exons) for t in tt]
