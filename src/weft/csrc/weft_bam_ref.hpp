@@ -458,7 +458,8 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
     std::map<std::pair<int32_t, int32_t>, int> raw_cnt;
     std::map<std::pair<int32_t, int32_t>, double> raw_err;
     for (const auto* r : reads) {
-        for (const auto& iv : r->introns) {
+        for (size_t ii = 0; ii < r->introns.size(); ++ii) {
+            const auto& iv = r->introns[ii];
             raw_cnt[iv] += 1;
             raw_err[iv] += r->err_rate;
         }
@@ -524,7 +525,15 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
                 if (bit == anchor_buckets.end()) continue;
                 for (int cid : bit->second) {
                     const auto& cl = clusters[cid];
-                    if (ic && raw_cnt[iv] >= 2 && is_canon(cl.as_, cl.ae_) && (s != cl.as_ || e != cl.ae_)) continue;
+                    if (ic && raw_cnt[iv] >= 2 && is_canon(cl.as_, cl.ae_) && (s != cl.as_ || e != cl.ae_)) {
+                        int anchor_c = raw_cnt[cl.members[0]];
+                        if (local_channel_mdl_branch_test(static_cast<double>(raw_cnt[iv]),
+                                                          static_cast<double>(anchor_c + raw_cnt[iv]),
+                                                          std::max(meps, 0.002), std::max(phi_disp, 0.05), 2,
+                                                          std::max<int>(static_cast<int>(sorted_raw.size()), 1))) {
+                            continue;
+                        }
+                    }
                     int reff = std::max(rad, cl.rad);
                     int ds = std::abs(s - cl.as_), de = std::abs(e - cl.ae_);
                     if (ds <= reff && de <= reff && ds + de < best_d) {
@@ -611,13 +620,12 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         double pd = std::max({donor_d[s], acc_d[e], cnt});
         double meps = intron_meps[kv.first];
         bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : true;
-        double eps_j = std::max(0.001, meps * meps) * (ic ? 1.0 : 5.0);
         if (cnt < 2.0) continue;
+        // Single continuous two-base junction error rate: meps^2 (1e-3 floor; 5x for non-canonical motifs)
+        double eps_j = std::max(0.001, meps * meps) * (ic ? 1.0 : 5.0);
         double eff_p = ic ? pd : std::max(pd, 0.25 * max_iv_cnt);
-        if (ic && cnt >= 0.5 * pd) {
-            valid_introns.insert(kv.first);
-        } else if (local_channel_mdl_branch_test(cnt, eff_p, std::min(0.25, eps_j),
-                                                 std::max(phi_disp, 0.05), ic ? 3 : 16, n_iv_tests)) {
+        if (local_channel_mdl_branch_test(cnt, eff_p, std::min(0.25, eps_j),
+                                          std::max(phi_disp, 0.05), ic ? 3 : 16, n_iv_tests)) {
             valid_introns.insert(kv.first);
         }
     }
@@ -807,6 +815,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
             continue;
         }
         if (skip_w > 0.0) {
+            if (ib - ia < 20) continue;  // exclude <20 bp intronic alignment overhang stubs
             double cov_s = seg_full[idx];
             if (cov_s < 2.0) continue;
             if (!local_channel_mdl_branch_test(cov_s, cov_s + skip_w, 0.05, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1)))
@@ -836,6 +845,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         float err_rate = 0.005f;
         std::string umi;
         std::string cb;
+        bool is_single_mol_long = false;
     };
     auto map_blocks = [&](const std::vector<std::pair<int32_t, int32_t>>& blks) -> std::vector<int> {
         std::vector<int> nodes;
@@ -864,7 +874,10 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         if (is_paired && !cf.r->qname.empty()) {
             pe_groups[cf.r->qname].push_back({std::move(p), cf.r});
         } else {
-            raw_meus.push_back({std::move(p), {}, 1.0, cf.r->start, cf.r->end, cf.r->err_rate, cf.r->umi, cf.r->cb});
+            int32_t aln_bp = 0;
+            for (const auto& bk : cf.blocks) aln_bp += (bk.second - bk.first);
+            bool sml = ((cf.r->flag & 0x1u) == 0) && (aln_bp >= 250) && ((cf.r->end - cf.r->start) >= 300);
+            raw_meus.push_back({std::move(p), {}, 1.0, cf.r->start, cf.r->end, cf.r->err_rate, cf.r->umi, cf.r->cb, sml});
         }
     }
     for (auto& kv : pe_groups) {
@@ -992,7 +1005,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
                     s_min = std::min(s_min, r->start_bp);
                     e_max = std::max(e_max, r->end_bp);
                 }
-                dedup_meus.push_back({best->path, best->mate_path, w_mol, s_min, e_max, best->err_rate, root_u, cb_str});
+                dedup_meus.push_back({best->path, best->mate_path, w_mol, s_min, e_max, best->err_rate, root_u, cb_str, best->is_single_mol_long});
             }
         }
     } else {
@@ -1007,10 +1020,12 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
             using CKey = std::tuple<std::vector<int>, std::vector<int>, int32_t, int32_t>;
             std::map<CKey, double> c_tot;
             std::map<CKey, float> c_err;
+            std::map<CKey, bool> c_sml;
             for (const auto& m : coord_m) {
                 CKey k{m.path, m.mate_path, m.start_bp, m.end_bp};
                 c_tot[k] += m.weight;
                 if (!c_err.count(k)) c_err[k] = m.err_rate;
+                if (m.is_single_mol_long) c_sml[k] = true;
             }
             std::vector<double> depths;
             depths.reserve(c_tot.size());
@@ -1024,7 +1039,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
                 double c = kv.second;
                 double w_eff = (c <= tau) ? c : (tau + std::log1p(c - tau));
                 dedup_meus.push_back({std::get<0>(kv.first), std::get<1>(kv.first), w_eff,
-                                      std::get<2>(kv.first), std::get<3>(kv.first), c_err[kv.first]});
+                                      std::get<2>(kv.first), std::get<3>(kv.first), c_err[kv.first], "", "", c_sml[kv.first]});
             }
         }
     }
@@ -1053,9 +1068,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         }
         int mf = m.path.front();
         int ml = m.mate_path.empty() ? m.path.back() : m.mate_path.back();
-        int32_t pspan = 0;
-        for (int v : m.path) pspan += (kept[v].second - kept[v].first);
-        if (m.mate_path.empty() && m.path.size() >= 3 && std::abs(m.end_bp - m.start_bp) >= 450 && pspan >= 400) {
+        if (m.is_single_mol_long && m.mate_path.empty() && m.path.size() >= 3) {
             start_hits[mf] += m.weight;
             end_hits[ml] += m.weight;
             int reps = std::min(10, std::max(1, static_cast<int>(std::round(m.weight))));
@@ -1163,28 +1176,63 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         double uexp = std::min(1.0, 30.0 / std::max(ex_len, 1.0));
         return (frac >= std::max(0.45, 2.0 * uexp));
     };
+    // Compute exact incoming/outgoing observed edge flow per node & empirical locus coverage decay rates (gamma_3p / gamma_5p)
+    std::vector<double> fin_w(n_nodes, 0.0), fout_w(n_nodes, 0.0);
+    for (const auto& kv : edge_w) {
+        fin_w[kv.first.second] += kv.second;
+        fout_w[kv.first.first] += kv.second;
+    }
+    // Leave-one-out empirical per-base coverage decay estimator (never contaminated by node u's own alt-TSS/TES step!)
+    std::vector<std::pair<int, double>> lr_nodes;
     for (int u = 0; u < n_nodes; ++u) {
-        if (!dag.in_edges[u].empty() && start_hits[u] >= 5.0 && is_sharp(st_coords[u], dag.lengths[u])) {
-            if (local_channel_mdl_branch_test(start_hits[u], start_hits[u] + thru_in[u], 0.05, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)))
-                dag.is_start[u] = 1;
+        if (!dag.in_edges[u].empty() && !dag.edges[u].empty() && fin_w[u] >= 2.0 && fout_w[u] >= 2.0 && dag.lengths[u] >= 20.0) {
+            lr_nodes.push_back({u, std::log(fout_w[u] / fin_w[u]) / dag.lengths[u]});
         }
-        if (!dag.edges[u].empty() && end_hits[u] >= 5.0 && is_sharp(en_coords[u], dag.lengths[u])) {
-            if (local_channel_mdl_branch_test(end_hits[u], end_hits[u] + thru_out[u], 0.03, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)))
-                dag.is_end[u] = 1;
+    }
+    auto loo_median_decay = [&](int excl_u, double sign) -> double {
+        std::vector<double> vals;
+        vals.reserve(lr_nodes.size());
+        for (const auto& kv : lr_nodes) {
+            if (kv.first == excl_u) continue;
+            vals.push_back(std::max(0.0, std::min(0.005, sign * kv.second)));
+        }
+        if (vals.empty()) return -1.0;
+        std::sort(vals.begin(), vals.end());
+        size_t m = vals.size();
+        return (m % 2 == 1) ? vals[m / 2] : 0.5 * (vals[m / 2 - 1] + vals[m / 2]);
+    };
+    for (int u = 0; u < n_nodes; ++u) {
+        if (!dag.in_edges[u].empty()) {
+            bool peak_s = (start_hits[u] >= 5.0 && is_sharp(st_coords[u], dag.lengths[u]) &&
+                           local_channel_mdl_branch_test(start_hits[u], start_hits[u] + thru_in[u], 0.05, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+            double exc_s = fout_w[u] - fin_w[u];
+            double g3_u = loo_median_decay(u, 1.0);
+            double p0_s = (g3_u >= 0.0) ? std::min(0.95, 1.0 - 0.65 * std::exp(-g3_u * dag.lengths[u])) : 1.0;
+            bool flow_s = (exc_s > 0.0 && g3_u >= 0.0 &&
+                           local_channel_mdl_branch_test(exc_s, fout_w[u], p0_s, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+            if (peak_s || flow_s) dag.is_start[u] = 1;
+        }
+        if (!dag.edges[u].empty()) {
+            bool peak_e = (end_hits[u] >= 5.0 && is_sharp(en_coords[u], dag.lengths[u]) &&
+                           local_channel_mdl_branch_test(end_hits[u], end_hits[u] + thru_out[u], 0.03, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+            double exc_e = fin_w[u] - fout_w[u];
+            double g5_u = loo_median_decay(u, -1.0);
+            double p0_e = (g5_u >= 0.0) ? std::min(0.95, 1.0 - 0.65 * std::exp(-g5_u * dag.lengths[u])) : 1.0;
+            bool flow_e = (exc_e > 0.0 && g5_u >= 0.0 &&
+                           local_channel_mdl_branch_test(exc_e, fin_w[u], p0_e, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+            if (peak_e || flow_e) dag.is_end[u] = 1;
         }
     }
 
-    // Median read error rate -> junction-level eps_hat
-    std::vector<float> evs;
-    evs.reserve(clean_reads.size());
-    for (const auto& cf : clean_reads) evs.push_back(cf.r->err_rate);
-    std::sort(evs.begin(), evs.end());
-    double med_e = evs.empty() ? 0.005 : static_cast<double>(evs[evs.size() / 2]);
+    // Exact mixture mean read error rate -> junction-level eps_hat (calibrated for short, long, and hybrid mixtures!)
+    double sum_e = 0.0;
+    for (const auto& cf : clean_reads) sum_e += static_cast<double>(cf.r->err_rate);
+    double mean_e = clean_reads.empty() ? 0.005 : (sum_e / static_cast<double>(clean_reads.size()));
     dag.node_counts = node_w;
     dag.n_loci_genome = n_loci_total;
     dag.locus_len_bp = std::max(sum_len, 100.0);
     dag.bg_density_per_bp = bg_density_per_bp;
-    dag.eps_hat = std::max(0.001, med_e * med_e);
+    dag.eps_hat = std::max(0.001, mean_e * mean_e);
     dag.phi_disp = phi_disp;
     dag.alpha_fwer = 0.01;
 

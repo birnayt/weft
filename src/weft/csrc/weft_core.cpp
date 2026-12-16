@@ -198,23 +198,25 @@ static inline double path_branch_bits(const SegmentDAG& dag, const std::vector<i
 
 static inline double set_struct_bits(const SegmentDAG& dag, const std::vector<std::vector<int>>& paths) {
     if (paths.empty()) return 0.0;
-    // Unified Two-Part Rissanen structural description length across both reference-guided and de novo graphs:
-    //   Part 1: Code each unique graph edge in E(S) once at cost log(L_locus)
-    //   Part 2: Code each isoform path's origin + Shannon branching choices + branching-fork specification
+    // Exact Shannon-Rissanen structural description length on validated splice/unitig DAG G:
+    //   Linear constitutive edges (out_deg(u)==1 && in_deg(v)==1) carry 0 bits of branching ambiguity;
+    //   only branching edges E_branch(S) and per-path origin + Shannon branching choices are coded!
     double loc_bits = std::log(std::max(dag.locus_len_bp, 100.0));
-    std::set<std::pair<int, int>> uniq_edges;
+    std::set<std::pair<int, int>> uniq_br_edges;
     double bits = 0.0;
     for (const auto& p : paths) {
         bits += path_branch_bits(dag, p) + loc_bits;
         int n_br = 0;
         for (size_t i = 0; i + 1 < p.size(); ++i) {
             int u = p[i], v = p[i + 1];
-            uniq_edges.insert({u, v});
-            if (dag.edges[u].size() > 1 || dag.in_edges[v].size() > 1) ++n_br;
+            if (dag.edges[u].size() > 1 || dag.in_edges[v].size() > 1) {
+                uniq_br_edges.insert({u, v});
+                ++n_br;
+            }
         }
         bits += static_cast<double>(n_br) * 0.5 * loc_bits;
     }
-    bits += static_cast<double>(uniq_edges.size()) * loc_bits;
+    bits += static_cast<double>(uniq_br_edges.size()) * loc_bits;
     return bits;
 }
 
@@ -226,10 +228,11 @@ static inline double bg_null_prob(const SegmentDAG& dag, const MEU& m) {
     int n_jumps = std::max(0, static_cast<int>(m.path.size()) - 1) + (m.mate_path.empty() ? 0 : 1);
     if (n_jumps == 0) return base_p;
     double eps = std::max(dag.eps_hat, 1e-3);
+    double p_jump = eps;
     double p = base_p;
     int cap = std::min(n_jumps, 4);
-    for (int i = 0; i < cap; ++i) p *= eps;
-    return p;
+    for (int i = 0; i < cap; ++i) p *= p_jump;
+    return std::max(p, 1e-15);
 }
 
 // ---------------------------------------------------------------------------

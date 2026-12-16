@@ -283,7 +283,7 @@ def main():
 
     MW = f"{WORK_DIR}/bench_mouse_chr9"
     with open(f"{MW}/mouse_chr9_results.json") as f:
-        m_prev = json.load(f)["blind_mouse_chr9_ont"]
+        m_prev = json.load(f)["mouse_chr9_ont_sparse"]
     w_m9 = f"{MW}/v010_weft_m9.gtf"
     _, dtw, rssw = run_timed_mem(f'python3 -c "import weft; weft.assemble_reference(\'{MW}/chr9_ont.bam\', \'{w_m9}\', ref_fasta=\'{MW}/chr9.4M.fa\')"')
     out["mouse_chr9_ont_sparse"] = {

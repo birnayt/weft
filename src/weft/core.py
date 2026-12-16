@@ -60,18 +60,18 @@ class SegmentDAG:
         if not paths:
             return 0.0
         lb = math.log(max(self.locus_len_bp, 100.0))
-        uniq_e: Set[Tuple[int, int]] = set()
+        uniq_br: Set[Tuple[int, int]] = set()
         bits = 0.0
         for p in paths:
             bits += self.path_branch_bits(p) + lb
             n_br = 0
             for i in range(len(p) - 1):
                 u, v = p[i], p[i + 1]
-                uniq_e.add((u, v))
                 if len(self.edges.get(u, [])) > 1 or len(self.in_edges.get(v, [])) > 1:
+                    uniq_br.add((u, v))
                     n_br += 1
             bits += 0.5 * n_br * lb
-        return bits + len(uniq_e) * lb
+        return bits + len(uniq_br) * lb
 
 
 @dataclass
@@ -591,7 +591,8 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
     for i, m in enumerate(classes):
         base_p = min(0.95, max(float(dag.lengths[m.path[0]]) / L_loc, 1e-4))
         nj = max(0, len(m.path) - 1) + (1 if m.mate_path else 0)
-        lam0[i] = base_p * (max(dag.eps_hat, 1e-3) ** min(nj, 4)) if nj > 0 else base_p
+        p_j = max(dag.eps_hat, 1e-3)
+        lam0[i] = max(base_p * (p_j ** min(nj, 4)), 1e-15) if nj > 0 else base_p
     s_l0 = float(lam0.sum())
     if s_l0 > 1.0:
         lam0 /= s_l0
@@ -883,7 +884,6 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                 p_flow = tuple(p_pre + p_suf)
                 if p_flow not in active_set and p_flow != p_dp and p_flow != best_fl:
                     proposals.append(p_flow)
-
         if not proposals:
             break
 

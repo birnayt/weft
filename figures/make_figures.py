@@ -369,8 +369,8 @@ def fig3():
     axc.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.0, 1.0), frameon=False, fontsize=6.3, handletextpad=0.3, borderaxespad=0.2)
     assert abs(100 * cert.mean() - A["phasing_certified_pct"]) < 0.01
     header(fig, axc, "c", r"No reference genome: WEFT de novo transcripts from real $\mathbfit{S.\,pombe}$ reads, annotated by PARALLAX " + V["PARALLAX"], dx=0.22, dy=0.045,
-           sub="{} of {} transcripts matched a protein ({} distinct proteins); index and search took {:.0f} s on one GPU".format(
-               A["n_annotated_transcripts"], A.get("n_query_denovo_transcripts") or A["n_input_denovo_transcripts"], A["n_unique_proteins_recovered"], A["total_sec"]))
+           sub="The {} longest de novo transcripts from WEFT {}: {} matched a protein ({} distinct proteins); index and search took {:.0f} s on one GPU".format(
+               A.get("n_query_denovo_transcripts") or A["n_input_denovo_transcripts"], A.get("weft_version", J["version"]), A["n_annotated_transcripts"], A["n_unique_proteins_recovered"], A["total_sec"]))
     axd = fig.add_subplot(gb[0, 1])
     axd.hist(pid, bins=np.arange(0, 105, 5), color=C["WEFT"], lw=0.4, ec="white")
     axd.axvline(pid.mean(), color=INK, lw=0.7, ls=(0, (3, 2)))

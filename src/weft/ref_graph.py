@@ -590,6 +590,8 @@ def _assemble_locus_ref(
             continue
         enclosing_splice_cnt = sum(intron_counts.get((s, e), 0.0) for s, e in valid_introns if s <= a and b <= e)
         if enclosing_splice_cnt > 0.0:
+            if b - a < 20:
+                continue
             c_ret = iv_full_cov[k]
             if c_ret < 2.0:
                 continue
