@@ -2,6 +2,9 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/weft/blob/main/paper/WEFT.pdf)
 
+
+https://github.com/user-attachments/assets/fc64da76-7541-46c2-b06d-e159f8dc4e75
+
 **Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembler**
 
 WEFT (`weft-asm`) assembles full-length transcript isoforms across **short reads (Illumina paired-end/single-end)**, **long reads (PacBio Iso-Seq / ONT cDNA & direct RNA)**, **hybrid short+long datasets**, and **UMI-tagged single-cell RNA-seq** using **one unified C++20/OpenMP inference core**—operating seamlessly both **with a reference genome (native C++20/OpenMP direct BGZF/BAM front-end, with SAM/CRAM and `--umi` routed through the exact same binary front-end)** and **de novo (raw FASTQ/FASTA)** with **zero tuning knobs** (no dataset-specific FPKM, TPM, coverage, or $k$-mer flags), and connecting directly to [**PARALLAX**](https://pypi.org/project/parallax-align/) (`pip install parallax-align`) for zero-reference protein and ortholog annotation. *(Note: the linked PDF preprint `paper/WEFT.pdf` documents the v0.2.0 architecture; v0.3.0 adds the error-rate-calibrated jitter consolidation, intronic overhang guard, decay-calibrated Kirchhoff flow-excess alt-TSS/TES detection, and Shannon branch-only structural MDL summarized below.)*
