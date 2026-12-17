@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to WEFT. Numbers come from the README and release notes of each version.
+
+## v0.5.0 — 2026-12-17
+
+- **Partition-of-unity fragment-length kernel and multi-channel hybrid separation:** a per-channel 16-bin empirical fragment-length kernel and channel-separated long-read flows. Human chr22 hybrid 75.98 → 84.81 (StringTie: 63.89); chr22 ONT 84.55 → 85.80 at 100.0% base precision; SIRV ONT 56.37 → 61.24 (locus sensitivity 83.3% → 94.4%); SIRV hybrid 58.33 → 59.98.
+- **Consistent Gamma-Poisson NB EM and active Fisher-Laplace NML:** matched NB pricing weights; the overriding BIC floor is gone.
+- **Validated-bundle singleton junction admission and strand-specific Q25 background:** mouse chr9 sparse ONT 3.01 → 9.25 (StringTie `-L`: 8.35); *S. pombe* PE 67.57 → 68.03 (locus sensitivity 27.6% → 36.7%); *D. melanogaster* 16.81 → 17.97; *A. thaliana* 5.67 → 7.21; real MinION 33.13 → 33.77.
+- **Joint Poisson-Multinomial EM cross-cell phasing:** 100% exact on sparse 2×2 bridges at 2–5 UMIs per cell (from 0%), plus an Empirical-Bayes `--cell-matrix`.
+- **Streaming and chimera split:** 50M alignments in 156.0 MB peak RSS; 4,000-gene BAM with one chimeric read 7.08 s → 0.61 s.
+- Phred MAPQ/NH weighting of multi-mapped reads. 44/44 tests pass.
+
+## v0.4.0 — 2026-12-17
+
+- Constant-memory calibration pass and a coordinate-streamed, locus-by-locus BAM engine: 50M alignments in 196.7 MB peak RSS (114× less RAM) and a real 34.3M-alignment *D. melanogaster* run in 1.6 GB.
+- On-demand `.fai` FASTA access and post-validation connected-component locus splitting (4,000 genes + 1 chimera: 256 transcripts in 210 s → 4,000/4,000 in 7.1 s).
+- Continuous local flanking background: 1,000/1,000 single-exon genes (from 37/1,000) with 0 null false positives.
+- Streaming chunked de novo assembly with a data-sized counting Bloom filter and U → T direct-RNA support.
+- Native C++20 10x cross-cell phasing, `--cell-matrix`, and `-G` guide GTF. 37/37 tests pass.
+
+## v0.3.0 — 2026-12-16
+
+- Error-rate-calibrated splice-jitter merging, intronic overhang stub guard, leave-one-out Kirchhoff alt-TSS/TES, and exact Shannon branch-only structural MDL.
+- Real 838k MinION direct RNA +11.38 intron-chain F1 to 33.59 in 6.81 s (IsoQuant 25.56; StringTie `-L` 24.40). Real *S. pombe* PE 66.10 vs StringTie 65.20; SIRV PE 30.93 vs 29.71; human chr22 PE 36.47 → 48.43; hybrid 73.93. 29/29 tests pass.
+
+## v0.2.0 — 2026-12-16
+
+- First release: one zero-tuning de novo and reference-guided assembler with a C++20/OpenMP BGZF/BAM front-end (25/25 tests).
+- chr22 ONT 83.5 intron-chain F1 at 16.4× the speed and 7.6× less RAM than IsoQuant; de novo chr22 58.6, beating RNA-Bloom at 9.9× the speed and 16.6× less RAM.
+
+## Known limitations in detail
+
+Measured on v0.5.0.
+
+- **Versus v0.4.0:** intron-chain F1 improves or ties on all 11 reference-guided benchmarks (chr22 hybrid +8.83, 75.98 → 84.81; mouse chr9 ONT +6.24, 3.01 → 9.25, passing StringTie's 8.35; SIRV ONT +4.87; *A. thaliana* +1.54; *D. melanogaster* +1.16; *S. pombe* locus sensitivity +9.1 pp).
+- **Sparse unguided runs:** *D. melanogaster* 17.97 vs StringTie 22.24, *A. thaliana* 7.21 vs 9.48, and mouse chr9 ONT 9.25 vs IsoQuant 15.11. WEFT keeps higher intron-chain precision there (62.2% on *D. melanogaster*, 36.3% on *A. thaliana*, 99.4% intron precision) and 0 null false positives, at lower sensitivity.
+- **Hybrid vs ONT:** chr22 hybrid (84.81, 86.7% intron-chain sensitivity) sits 0.99 below chr22 ONT (85.80, 86.1%), mainly from MAPQ = 1 paralogous short-read alignments outside the 35-gene panel and a 4 bp noisy ONT jitter offset. SIRV hybrid (59.98) sits 1.26 below SIRV ONT (61.24).
+- **De novo:** the exact geometric kernel and consistent NB EM lowered simulated chr22 de novo F1 from 57.23 to 53.91 (80.6% precision, 4.85% chimeras), while SIRV (49.50 vs 49.86; chimeras 20.0% → 22.45%) and real *S. pombe* (32.60 vs 32.61, 89.7% precision) stayed nearly flat.
+- **Real MinION SRR12961088:** locus sensitivity 77.8% → 66.7% and base precision 78.1% → 76.3%, while intron-chain F1 rose 33.13 → 33.77 and emitted mRNAs fell 95 → 85.
+- **Runtime:** 1.3–2.7× slower than v0.4.0 on several runs (*S. pombe* 3.77 s → 7.70 s, *D. melanogaster* 6.61 s → 13.59 s, *A. thaliana* 2.97 s → 7.68 s, synthetic 50M 29.7 s → 62.4 s, chr22 de novo 1.64 s → 3.13 s, *S. pombe* de novo 102.7 s → 159.0 s). v0.5.0 was measured on a different host instance, and peak RAM on the 50M run dropped 196.7 MB → 156.0 MB.
+- **Cross-cell null rate:** calibrated to nominal α = 1% (7/1,200 = 0.58% across 6 depth-heterogeneous modes, including 0/200 on Pareto-depth independent cell-specific proportions), not literally 0%.
+- **Noisy long-read de novo:** > 5% error raw ONT/PacBio needs overlap-consensus graphs rather than exact k-mers; WEFT detects and rejects these inputs and points to `--bam`. Short reads and HiFi/CCS assemble de novo.
+- **Shared repeats:** very large gene families sharing an identical internal repeat collapse into one high-degree de Bruijn component without paired-end mates.
+- **Phasing identifiability:** cross-cell phasing assumes molecule-level isoform proportions covary across cells; independently co-regulated exons without physical linkage can also covary.
+- **Clumpy background:** null calibration holds for locally uniform background; isolated 1 kb intronic piles that stand out sharply from their ±10 kb flanks look like single-exon genes (~68 single-exon calls per Mb on a clumpy 0.5x null).
