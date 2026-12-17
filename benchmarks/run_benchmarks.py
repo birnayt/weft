@@ -1,4 +1,4 @@
-"""Reproducible benchmark suite for WEFT v0.4.0 against StringTie 3.0.3, IsoQuant 4.2.0, RNA-Bloom 2.0.1, and Trinity 2.16.5."""
+"""Reproducible benchmark suite for WEFT v0.5.0 against StringTie 3.0.3, IsoQuant 4.2.0, RNA-Bloom 2.0.1, and Trinity 2.16.5."""
 from __future__ import annotations
 import json
 import os

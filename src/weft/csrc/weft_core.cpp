@@ -36,11 +36,22 @@
 
 namespace weft {
 
+struct FragLenBin {
+    double len_bp = 150.0;
+    double prob = 1.0;
+};
+
+struct ChannelModel {
+    std::vector<FragLenBin> bins;
+    double read_bp = 150.0;  // mate length for unmerged paired-end intersection
+};
+
 struct MEU {
     std::vector<int> path;
     std::vector<int> mate_path;  // empty if single-end / long read / merged PE
     double weight = 1.0;
     uint32_t cell_id = 0;
+    uint8_t channel_id = 0;
 };
 
 struct SegmentDAG {
@@ -63,6 +74,7 @@ struct SegmentDAG {
     double alpha_fwer = 0.01;
     int k_overlap = 0;  // k-mer overlap length for de novo sequence stitching (0 for ref-guided)
     double med_read_len_bp = 0.0;
+    std::vector<ChannelModel> ch_models;  // optional empirical fragment-length distribution per channel
 };
 
 struct LocusSolution {
@@ -162,25 +174,124 @@ static inline double effective_path_length_3p(
     return std::max(z, 1.0);
 }
 
-static inline double subpath_kernel_unnorm(
-    const MEU& m,
+static inline double exp_interval_mass(double lo, double hi, double L_rem, double gamma) {
+    if (hi <= lo) return 0.0;
+    if (gamma <= 1e-9) return hi - lo;
+    double w_lo = std::max(0.0, L_rem - hi);
+    double w_hi = std::max(w_lo, L_rem - lo);
+    return (std::exp(-gamma * w_lo) - std::exp(-gamma * w_hi)) / gamma;
+}
+
+static inline double overlap_delta(double len_bp) {
+    return std::min(5.0, std::max(1.0, std::floor(len_bp * 0.5)));
+}
+
+static inline void build_path_cutpoints(
     const std::vector<int>& path,
     const std::vector<double>& lengths,
-    double gamma,
-    double ref_span_bp
+    std::vector<double>& S,
+    std::vector<double>& c_cut,
+    std::vector<double>& d_cut,
+    int k_overlap = 0
 ) {
-    if (m.path.empty() || !meu_compatible(m, path)) return 0.0;
-    int last_node = m.mate_path.empty() ? m.path.back() : m.mate_path.back();
-    int idx = find_node_idx(path, last_node);
-    if (idx < 0) return 0.0;
-    double d3 = 0.0;
-    for (size_t j = static_cast<size_t>(idx + 1); j < path.size(); ++j) {
-        d3 += lengths[path[j]];
+    size_t K = path.size();
+    S.resize(K + 1);
+    c_cut.resize(K + 1);
+    d_cut.resize(K + 1);
+    S[0] = 0.0;
+    (void)k_overlap;
+    for (size_t j = 0; j < K; ++j) S[j + 1] = S[j] + lengths[path[j]];
+    double Lp = S[K];
+    c_cut[0] = 0.0; c_cut[K] = Lp;
+    d_cut[0] = 0.0; d_cut[K] = Lp;
+    for (size_t j = 1; j < K; ++j) {
+        double lprev = S[j] - S[j - 1];
+        double lcur = S[j + 1] - S[j];
+        double dp = (k_overlap > 0) ? 0.5 : overlap_delta(lprev);
+        double dc = (k_overlap > 0) ? 0.5 : overlap_delta(lcur);
+        c_cut[j] = S[j] - std::min(dp, 0.5 * lprev);
+        d_cut[j] = S[j] + std::min(dc, 0.5 * lcur);
     }
-    double span_len = (m.path.size() == 1)
-        ? lengths[m.path[0]]
-        : std::min(ref_span_bp, lengths[m.path.front()] + lengths[m.path.back()]);
-    return (gamma > 1e-9) ? (span_len * std::exp(-gamma * d3)) : span_len;
+}
+
+static inline int find_subpath_start(const std::vector<int>& sub, const std::vector<int>& full) {
+    size_t m = sub.size(), n = full.size();
+    if (m == 0 || m > n) return -1;
+    int first = sub[0];
+    for (size_t i = 0; i + m <= n; ++i) {
+        if (full[i] == first) {
+            bool ok = true;
+            for (size_t j = 1; j < m; ++j) if (full[i + j] != sub[j]) { ok = false; break; }
+            if (ok) return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+// Exact partition-of-unity geometric compatibility probability P(MEU m | transcript p, channel F(f), gamma_3p)
+static inline double geom_kernel_prob(
+    const MEU& m,
+    const std::vector<int>& path,
+    const std::vector<double>& S,
+    const std::vector<double>& c_cut,
+    const std::vector<double>& d_cut,
+    const ChannelModel& cm,
+    double gamma
+) {
+    if (m.path.empty() || cm.bins.empty()) return 0.0;
+    int a1 = find_subpath_start(m.path, path);
+    if (a1 < 0) return 0.0;
+    int K = static_cast<int>(path.size());
+    int b1 = a1 + static_cast<int>(m.path.size()) - 1;
+    double Lp = S[K];
+    double prob = 0.0;
+    if (m.mate_path.empty()) {
+        bool is_full = (a1 == 0 && b1 == K - 1);
+        for (const auto& bin : cm.bins) {
+            double f = bin.len_bp;
+            if (f >= Lp) {
+                if (is_full) prob += bin.prob;
+                continue;
+            }
+            double L_rem = Lp - f;
+            double x_lo = std::max({0.0, c_cut[a1], d_cut[b1] - f});
+            double x_hi = std::min({L_rem, c_cut[a1 + 1], d_cut[b1 + 1] - f});
+            if (x_hi > x_lo) {
+                double z = (gamma > 1e-9) ? (1.0 - std::exp(-gamma * L_rem)) / gamma : L_rem;
+                prob += bin.prob * exp_interval_mass(x_lo, x_hi, L_rem, gamma) / std::max(z, 1e-12);
+            }
+        }
+    } else {
+        int a2 = find_subpath_start(m.mate_path, path);
+        if (a2 < 0 || a1 > a2) return 0.0;
+        int b2 = a2 + static_cast<int>(m.mate_path.size()) - 1;
+        double r_len = cm.read_bp;
+        double x1_lo_b = std::max(c_cut[a1], d_cut[b1] - r_len);
+        double x1_hi_b = std::min(c_cut[a1 + 1], d_cut[b1 + 1] - r_len);
+        double x2_lo_b = std::max(c_cut[a2], d_cut[b2] - r_len);
+        double x2_hi_b = std::min(c_cut[a2 + 1], d_cut[b2 + 1] - r_len);
+        if (x1_hi_b <= x1_lo_b || x2_hi_b <= x2_lo_b) return 0.0;
+        for (const auto& bin : cm.bins) {
+            double f = bin.len_bp;
+            if (f <= r_len) continue;
+            if (f >= Lp) {
+                if (a1 == 0 && b2 == K - 1 && r_len > d_cut[b1] && r_len <= d_cut[b1 + 1] &&
+                    (Lp - r_len) >= c_cut[a2] && (Lp - r_len) < c_cut[a2 + 1]) {
+                    prob += bin.prob;
+                }
+                continue;
+            }
+            double L_rem = Lp - f;
+            double shift = f - r_len;
+            double x_lo = std::max({0.0, x1_lo_b, x2_lo_b - shift});
+            double x_hi = std::min({L_rem, x1_hi_b, x2_hi_b - shift});
+            if (x_hi > x_lo) {
+                double z = (gamma > 1e-9) ? (1.0 - std::exp(-gamma * L_rem)) / gamma : L_rem;
+                prob += bin.prob * exp_interval_mass(x_lo, x_hi, L_rem, gamma) / std::max(z, 1e-12);
+            }
+        }
+    }
+    return prob;
 }
 
 static inline double path_branch_bits(const SegmentDAG& dag, const std::vector<int>& path) {
@@ -203,9 +314,6 @@ static inline double path_branch_bits(const SegmentDAG& dag, const std::vector<i
 
 static inline double set_struct_bits(const SegmentDAG& dag, const std::vector<std::vector<int>>& paths) {
     if (paths.empty()) return 0.0;
-    // Exact Shannon-Rissanen structural description length on validated splice/unitig DAG G:
-    //   Linear constitutive edges (out_deg(u)==1 && in_deg(v)==1) carry 0 bits of branching ambiguity;
-    //   only branching edges E_branch(S) and per-path origin + Shannon branching choices are coded!
     double loc_bits = std::log(std::max(dag.locus_len_bp, 100.0));
     std::set<std::pair<int, int>> uniq_br_edges;
     double bits = 0.0;
@@ -406,39 +514,69 @@ static void fit_fullspace_em(
     const std::vector<double>& y,
     const std::vector<double>& lam0,
     std::vector<double>& theta,
-    double& theta0
+    double& theta0,
+    double phi_disp = 0.0
 ) {
     size_t M = y.size();
     size_t P = K_cols.size();
     double total_y = 0.0;
     for (double v : y) total_y += v;
-    if (P == 0) {
+    bool use_nb = (phi_disp > 1e-6);
+    if (P == 0 && !use_nb) {
         theta.clear();
         theta0 = total_y;
         return;
     }
     theta.assign(P, total_y / static_cast<double>(P + 1));
-    theta0 = std::max(total_y * 0.01, 1e-3);
+    theta0 = (P == 0) ? std::max(total_y, 1e-3) : std::max(total_y * 0.01, 1e-3);
 
-    std::vector<double> ratio(M, 0.0);
+    double r = use_nb ? (1.0 / phi_disp) : 0.0;
+    std::vector<double> u_j(P, 0.0);
+    double u0 = 0.0;
+    if (use_nb) {
+        double sl0 = 0.0;
+        for (size_t i = 0; i < M; ++i) sl0 += lam0[i];
+        u0 = std::max(0.0, 1.0 - std::min(1.0, sl0));
+        for (size_t j = 0; j < P; ++j) {
+            double cs = 0.0;
+            for (size_t i = 0; i < M; ++i) cs += K_cols[j][i];
+            u_j[j] = std::max(0.0, 1.0 - cs);
+        }
+    }
+
+    std::vector<double> ratio(M, 0.0), dw(M, 0.0);
     for (int it = 0; it < 120; ++it) {
         for (size_t i = 0; i < M; ++i) {
             double lam = theta0 * lam0[i];
             for (size_t j = 0; j < P; ++j) lam += K_cols[j][i] * theta[j];
-            ratio[i] = y[i] / std::max(lam, 1e-15);
+            double ls = std::max(lam, 1e-15);
+            ratio[i] = y[i] / ls;
+            if (use_nb) dw[i] = (y[i] + r) / (ls + r);
         }
         double diff = 0.0;
         for (size_t j = 0; j < P; ++j) {
-            double dot = 0.0;
+            double dot = 0.0, den = 1.0;
             const auto& col = K_cols[j];
-            for (size_t i = 0; i < M; ++i) dot += col[i] * ratio[i];
-            double nt = theta[j] * dot;
+            if (use_nb) {
+                double dsum = 0.0;
+                for (size_t i = 0; i < M; ++i) { dot += col[i] * ratio[i]; dsum += col[i] * dw[i]; }
+                den = std::max(dsum + u_j[j], 1e-15);
+            } else {
+                for (size_t i = 0; i < M; ++i) dot += col[i] * ratio[i];
+            }
+            double nt = theta[j] * (dot / den);
             diff = std::max(diff, std::abs(nt - theta[j]));
             theta[j] = nt;
         }
-        double dot0 = 0.0;
-        for (size_t i = 0; i < M; ++i) dot0 += lam0[i] * ratio[i];
-        double nt0 = theta0 * dot0;
+        double dot0 = 0.0, den0 = 1.0;
+        if (use_nb) {
+            double dsum0 = 0.0;
+            for (size_t i = 0; i < M; ++i) { dot0 += lam0[i] * ratio[i]; dsum0 += lam0[i] * dw[i]; }
+            den0 = std::max(dsum0 + u0, 1e-15);
+        } else {
+            for (size_t i = 0; i < M; ++i) dot0 += lam0[i] * ratio[i];
+        }
+        double nt0 = theta0 * (dot0 / den0);
         diff += std::abs(nt0 - theta0);
         theta0 = nt0;
         if (diff < 1e-7 * std::max(1.0, total_y)) break;
@@ -527,9 +665,9 @@ static double fullspace_mdl(
             ld += std::log(1.0 + s * theta[a] * theta[a]);
         }
     }
-    double bic_floor = 0.5 * static_cast<double>(P) * std::log(std::max(W_loc, std::exp(1.0)));
-    double nml_comp = (ld >= 0.0) ? (0.5 * ld) : bic_floor;
-    return nll + struct_cost + std::max(nml_comp, bic_floor);
+    double bic_fallback = 0.5 * static_cast<double>(P) * std::log(std::max(W_loc, std::exp(1.0)));
+    double nml_comp = (ld >= 0.0) ? (0.5 * ld) : bic_fallback;
+    return nll + struct_cost + nml_comp;
 }
 
 struct VecHash {
@@ -940,10 +1078,10 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         dag.phi_disp = est;
     }
 
-    // Aggregate identical (path, mate_path) MEU equivalence classes
-    std::map<std::pair<std::vector<int>, std::vector<int>>, double> cls_map;
+    // Aggregate identical (path, mate_path, channel_id) MEU equivalence classes
+    std::map<std::tuple<std::vector<int>, std::vector<int>, uint8_t>, double> cls_map;
     for (const auto& m : meus) {
-        cls_map[{m.path, m.mate_path}] += m.weight;
+        cls_map[{m.path, m.mate_path, m.channel_id}] += m.weight;
     }
     std::vector<MEU> classes;
     std::vector<double> y;
@@ -951,16 +1089,16 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     y.reserve(cls_map.size());
     double W_total = 0.0;
     bool has_splice = false;
-    std::map<size_t, double> obs_len_weights;
+    std::map<uint8_t, double> ch_W;
     for (const auto& kv : cls_map) {
-        MEU m{kv.first.first, kv.first.second, kv.second};
+        uint8_t ch = std::get<2>(kv.first);
+        MEU m{std::get<0>(kv.first), std::get<1>(kv.first), kv.second, 0u, ch};
         if (m.path.size() > 1 || !m.mate_path.empty()) has_splice = true;
-        obs_len_weights[m.path.size()] += kv.second;
+        ch_W[ch] += kv.second;
         W_total += kv.second;
         classes.push_back(std::move(m));
         y.push_back(kv.second);
     }
-    for (auto& kv : obs_len_weights) kv.second /= std::max(W_total, 1e-12);
 
     // Exact single-exon (unspliced) genome-background Poisson MDL test:
     // Compares observed molecules W_total against expected genomic background mu_bg = max(bg_density * L, 0.5).
@@ -998,63 +1136,131 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     }
 
     size_t M = classes.size();
-    double ref_span_bp = 150.0;
-    {
-        std::vector<double> obs_bps;
-        obs_bps.reserve(M);
-        for (size_t i = 0; i < M; ++i) {
-            double bp = 0.0;
-            for (int v : classes[i].path) bp += dag.lengths[v];
-            if (bp > 0.0) obs_bps.push_back(bp);
-        }
-        if (!obs_bps.empty()) {
-            std::sort(obs_bps.begin(), obs_bps.end());
-            double cap_span = std::max(500.0, dag.med_read_len_bp);
-            ref_span_bp = std::max(50.0, std::min(cap_span, obs_bps[obs_bps.size() / 2]));
+    // Build per-channel fragment-length models (from Pass-1 calibration when available, else inferred from observed MEU spans)
+    std::map<uint8_t, ChannelModel> eff_ch_models;
+    for (const auto& ckv : ch_W) {
+        uint8_t ch = ckv.first;
+        if (ch < dag.ch_models.size() && !dag.ch_models[ch].bins.empty()) {
+            eff_ch_models[ch] = dag.ch_models[ch];
+        } else {
+            // Infer empirical fragment-length distribution directly from observed MEUs in this channel
+            std::map<int, double> hist;
+            double tot = 0.0;
+            double r_sum = 0.0, r_w = 0.0;
+            for (size_t i = 0; i < M; ++i) {
+                if (classes[i].channel_id != ch) continue;
+                const auto& m = classes[i];
+                double Ss = 0.0;
+                for (int v : m.path) Ss += dag.lengths[v];
+                double la = dag.lengths[m.path.front()], lb = dag.lengths[m.path.back()];
+                double f_est = (m.path.size() == 1) ? std::max(1.0, 0.5 * la) : std::max(1.0, Ss - 0.5 * (la + lb));
+                if (!m.mate_path.empty()) {
+                    double S2 = 0.0;
+                    for (int v : m.mate_path) S2 += dag.lengths[v];
+                    double r2 = (m.mate_path.size() == 1) ? std::max(1.0, 0.5 * dag.lengths[m.mate_path[0]])
+                        : std::max(1.0, S2 - 0.5 * (dag.lengths[m.mate_path.front()] + dag.lengths[m.mate_path.back()]));
+                    double eff_med = (dag.k_overlap > 0 && dag.med_read_len_bp > dag.k_overlap + 1) ? (dag.med_read_len_bp - dag.k_overlap + 1.0) : dag.med_read_len_bp;
+                    double r_est = (eff_med > 10.0) ? eff_med : std::max(1.0, 0.5 * (f_est + r2));
+                    r_sum += r_est * m.weight; r_w += m.weight;
+                    // Shortest DAG-path bp strictly between m.path.back() and m.mate_path.front()
+                    int u_src = m.path.back(), v_dst = m.mate_path.front();
+                    double gap_bp = 0.0;
+                    if (v_dst > u_src) {
+                        std::vector<double> dist(v_dst - u_src + 1, 1e18);
+                        dist[0] = 0.0;
+                        for (int u = u_src; u < v_dst; ++u) {
+                            double du = dist[u - u_src];
+                            if (du >= 1e17) continue;
+                            for (int nx : dag.edges[u]) {
+                                if (nx > v_dst) continue;
+                                double nd = du + ((nx == v_dst) ? 0.0 : dag.lengths[nx]);
+                                if (nd < dist[nx - u_src]) dist[nx - u_src] = nd;
+                            }
+                        }
+                        if (dist[v_dst - u_src] < 1e17) gap_bp = dist[v_dst - u_src];
+                    }
+                    f_est = std::max(r_est + 20.0, 2.0 * r_est + gap_bp);
+                } else {
+                    if (ch == 1 && dag.med_read_len_bp > 10.0) {
+                        r_sum += dag.med_read_len_bp * m.weight; r_w += m.weight;
+                        f_est = std::max(f_est, 1.5 * dag.med_read_len_bp);
+                    } else {
+                        r_sum += f_est * m.weight; r_w += m.weight;
+                    }
+                }
+                int fb = std::max(1, static_cast<int>(std::round(f_est / 10.0)) * 10);
+                hist[fb] += m.weight;
+                tot += m.weight;
+            }
+            ChannelModel cm;
+            cm.read_bp = (r_w > 0.0) ? (r_sum / r_w) : 150.0;
+            if (tot > 0.0) {
+                if (hist.size() <= 16) {
+                    for (const auto& hk : hist) cm.bins.push_back({static_cast<double>(hk.first), hk.second / tot});
+                } else {
+                    constexpr int B = 16;
+                    std::map<int, double> qb;
+                    double cum = 0.0;
+                    auto it = hist.begin();
+                    for (int b = 0; b < B; ++b) {
+                        double target = ((b + 0.5) / B) * tot;
+                        while (std::next(it) != hist.end() && cum + it->second < target) { cum += it->second; ++it; }
+                        qb[it->first] += 1.0 / B;
+                    }
+                    for (const auto& qk : qb) cm.bins.push_back({static_cast<double>(qk.first), qk.second});
+                }
+            } else {
+                cm.bins.push_back({150.0, 1.0});
+            }
+            eff_ch_models[ch] = std::move(cm);
         }
     }
+
+    double ref_span_bp = 150.0;
+    if (!eff_ch_models.empty()) ref_span_bp = eff_ch_models.begin()->second.read_bp;
 
     std::vector<double> lam0(M, 0.0);
-    double sum_lam0_raw = 0.0;
+    std::map<uint8_t, double> ch_lam0_sum;
     for (size_t i = 0; i < M; ++i) {
         lam0[i] = bg_null_prob(dag, classes[i]);
-        sum_lam0_raw += lam0[i];
+        ch_lam0_sum[classes[i].channel_id] += lam0[i];
     }
-    if (sum_lam0_raw > 1.0) {
-        for (size_t i = 0; i < M; ++i) lam0[i] /= sum_lam0_raw;
+    for (size_t i = 0; i < M; ++i) {
+        uint8_t ch = classes[i].channel_id;
+        double sl = ch_lam0_sum[ch];
+        if (sl > 1.0) lam0[i] /= sl;
+        lam0[i] *= (ch_W[ch] / std::max(W_total, 1e-12));
     }
 
-    double null_mdl = fullspace_mdl(dag, {}, {}, y, lam0, {}, W_total);
+    std::vector<double> empty_th;
+    double null_theta0 = W_total;
+    fit_fullspace_em({}, y, lam0, empty_th, null_theta0, dag.phi_disp);
+    double null_mdl = fullspace_mdl(dag, {}, {}, y, lam0, empty_th, null_theta0);
     double locus_gate = std::log(static_cast<double>(std::max(dag.n_loci_genome, 1)) / std::max(dag.alpha_fwer, 1e-12));
 
     auto build_K_col = [&](const std::vector<int>& p) -> std::vector<double> {
-        double zp = effective_path_length_3p(p, dag.lengths, dag.gamma_3p);
         std::vector<double> col(M, 0.0);
-        double col_sum = 0.0;
+        if (p.empty()) return col;
+        std::vector<double> S, c_cut, d_cut;
+        build_path_cutpoints(p, dag.lengths, S, c_cut, d_cut, dag.k_overlap);
+        std::map<uint8_t, double> ch_col_sum;
         for (size_t i = 0; i < M; ++i) {
-            double kun = subpath_kernel_unnorm(classes[i], p, dag.lengths, dag.gamma_3p, ref_span_bp);
-            if (kun > 0.0) {
-                col[i] = kun / zp;
-                col_sum += col[i];
+            uint8_t ch = classes[i].channel_id;
+            double gp = geom_kernel_prob(classes[i], p, S, c_cut, d_cut, eff_ch_models.at(ch), dag.gamma_3p);
+            if (gp > 0.0) {
+                col[i] = gp;
+                ch_col_sum[ch] += gp;
             }
         }
-        double theo_mass = 0.0;
-        size_t n_p = p.size();
-        for (const auto& lw_kv : obs_len_weights) {
-            size_t L_w = lw_kv.first;
-            if (L_w <= n_p) {
-                for (size_t st = 0; st + L_w <= n_p; ++st) {
-                    double d3 = 0.0;
-                    for (size_t j = st + L_w; j < n_p; ++j) d3 += dag.lengths[p[j]];
-                    double sl = (L_w == 1)
-                        ? dag.lengths[p[st]]
-                        : std::min(ref_span_bp, dag.lengths[p[st]] + dag.lengths[p[st + L_w - 1]]);
-                    theo_mass += (sl * (dag.gamma_3p > 1e-9 ? std::exp(-dag.gamma_3p * d3) : 1.0)) / zp;
-                }
+        // Conservation-of-measure normalization (exact for SE/long and unmerged PE; clamps merged node-sharing PE overlap to <= 1.0)
+        for (size_t i = 0; i < M; ++i) {
+            if (col[i] > 0.0) {
+                uint8_t ch = classes[i].channel_id;
+                double alpha_ch = ch_W[ch] / std::max(W_total, 1e-12);
+                double norm = std::max(1.0, ch_col_sum[ch]);
+                col[i] = alpha_ch * (col[i] / norm);
             }
         }
-        double norm = std::max({theo_mass, col_sum, 1e-6});
-        for (double& v : col) v /= norm;
         return col;
     };
 
@@ -1062,7 +1268,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     std::vector<std::vector<double>> K_cols;
     std::set<std::vector<int>> active_set;
     std::vector<double> theta;
-    double theta0 = W_total;
+    double theta0 = null_theta0;
     double cur_mdl = null_mdl;
 
     // Build flat integer-array Subpath Automaton ONCE for this locus (zero heap allocations during CG!)
@@ -1077,7 +1283,13 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
             double lv = theta0 * lam0[i];
             for (size_t j = 0; j < K_cols.size(); ++j) lv += K_cols[j][i] * theta[j];
             lam_vec[i] = lv;
-            ratios[i] = y[i] / std::max(lv, 1e-15);
+            double ls = std::max(lv, 1e-15);
+            if (dag.phi_disp > 1e-6) {
+                double r_nb = 1.0 / dag.phi_disp;
+                ratios[i] = (r_nb * y[i] + ls * ls) / (ls * (ls + r_nb));
+            } else {
+                ratios[i] = y[i] / ls;
+            }
         }
         auto [p_dp, max_g] = dinkelbach_pricing_dp_fast(dag, aut, ratios, active_set);
 
@@ -1194,7 +1406,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
             cand_K.push_back(col_star);
             std::vector<double> cand_theta;
             double cand_theta0 = 0.0;
-            fit_fullspace_em(cand_K, y, lam0, cand_theta, cand_theta0);
+            fit_fullspace_em(cand_K, y, lam0, cand_theta, cand_theta0, dag.phi_disp);
             double cand_mdl = fullspace_mdl(dag, cand_paths, cand_K, y, lam0, cand_theta, cand_theta0);
             if (cand_mdl < best_cand_mdl - 1e-4) {
                 best_cand_mdl = cand_mdl;
@@ -1239,7 +1451,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
             }
             std::vector<double> sub_th;
             double sub_th0 = 0.0;
-            fit_fullspace_em(sub_K, y, lam0, sub_th, sub_th0);
+            fit_fullspace_em(sub_K, y, lam0, sub_th, sub_th0, dag.phi_disp);
             double sub_mdl = fullspace_mdl(dag, sub_p, sub_K, y, lam0, sub_th, sub_th0);
             if (sub_mdl <= cur_mdl + 1e-4) {
                 active_set.erase(active_paths[drop]);
@@ -1264,7 +1476,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         active_set.erase(active_paths[min_i]);
         active_paths.erase(active_paths.begin() + min_i);
         K_cols.erase(K_cols.begin() + min_i);
-        fit_fullspace_em(K_cols, y, lam0, theta, theta0);
+        fit_fullspace_em(K_cols, y, lam0, theta, theta0, dag.phi_disp);
         cur_mdl = fullspace_mdl(dag, active_paths, K_cols, y, lam0, theta, theta0);
     }
 
@@ -1299,7 +1511,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                         cand_K[j] = build_K_col(q2);
                         std::vector<double> cand_th;
                         double cand_th0 = 0.0;
-                        fit_fullspace_em(cand_K, y, lam0, cand_th, cand_th0);
+                        fit_fullspace_em(cand_K, y, lam0, cand_th, cand_th0, dag.phi_disp);
                         double cand_mdl = fullspace_mdl(dag, cand_p, cand_K, y, lam0, cand_th, cand_th0);
                         if (cand_mdl < cur_mdl - 1e-3) {
                             active_set.erase(p1); active_set.erase(p2);
@@ -1332,7 +1544,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     sol.abundances = std::move(theta);
     sol.unphased_bridges = detect_unphased_bridges(sol.paths, classes);
 
-    // Native C++20 cross-cell NNLS + uncapped Bonferroni permutation bridge-lifting (when cell_id strata exist)
+    // Native C++20 Joint Poisson-Multinomial EM + count-space permutation bridge phasing (zero R^2 attenuation!)
     if (!sol.unphased_bridges.empty() && sol.paths.size() >= 2) {
         std::unordered_map<uint32_t, int> cell_to_idx;
         for (const auto& m : meus) {
@@ -1350,29 +1562,6 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
             std::vector<std::vector<int>> cur_paths = sol.paths;
             std::vector<double> cur_abund = sol.abundances;
             bool any_phased = false;
-
-            auto solve_nnls_col = [](const std::vector<std::vector<double>>& A, const std::vector<double>& b_vec, int n_row, int n_col) -> std::vector<double> {
-                std::vector<double> x(n_col, 0.0), r = b_vec, col_norm2(n_col, 0.0);
-                for (int j = 0; j < n_col; ++j)
-                    for (int i = 0; i < n_row; ++i) col_norm2[j] += A[i][j] * A[i][j];
-                for (int it = 0; it < 60; ++it) {
-                    double max_d = 0.0;
-                    for (int j = 0; j < n_col; ++j) {
-                        if (col_norm2[j] <= 1e-12) continue;
-                        double dot = 0.0;
-                        for (int i = 0; i < n_row; ++i) dot += A[i][j] * r[i];
-                        double x_new = std::max(0.0, x[j] + dot / col_norm2[j]);
-                        double dx = x_new - x[j];
-                        if (std::abs(dx) > 1e-12) {
-                            x[j] = x_new;
-                            for (int i = 0; i < n_row; ++i) r[i] -= dx * A[i][j];
-                            max_d = std::max(max_d, std::abs(dx));
-                        }
-                    }
-                    if (max_d < 1e-9) break;
-                }
-                return x;
-            };
 
             for (int b : sol.unphased_bridges) {
                 std::map<std::vector<int>, int> pre_map, suf_map;
@@ -1395,90 +1584,97 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                     auto cit = cell_to_idx.find(m.cell_id);
                     if (cit == cell_to_idx.end()) continue;
                     int ci = cit->second;
-                    int hit_p = -1, cnt_p = 0;
-                    for (int j = 0; j < Dp; ++j) {
-                        bool ok = true, any_pre = false;
-                        for (int x : m.path) {
-                            if (x < b) { any_pre = true; if (find_node_idx(pres[j], x) < 0) { ok = false; break; } }
+                    auto scan_side = [&](bool is_pre) {
+                        int D = is_pre ? Dp : Ds;
+                        const auto& segs = is_pre ? pres : sufs;
+                        int hit = -1, cnt = 0;
+                        for (int j = 0; j < D; ++j) {
+                            bool ok = true, any_x = false;
+                            auto chk = [&](const std::vector<int>& v) {
+                                for (int x : v) {
+                                    if (is_pre ? (x < b) : (x > b)) {
+                                        any_x = true;
+                                        if (find_node_idx(segs[j], x) < 0) { ok = false; return; }
+                                    }
+                                }
+                            };
+                            chk(m.path);
+                            if (ok) chk(m.mate_path);
+                            if (ok && any_x) { hit = j; ++cnt; }
                         }
-                        if (ok && any_pre) { hit_p = j; ++cnt_p; }
-                    }
-                    if (cnt_p == 1) pre_c[ci][hit_p] += m.weight;
-                    int hit_s = -1, cnt_s = 0;
-                    for (int j = 0; j < Ds; ++j) {
-                        bool ok = true, any_suf = false;
-                        for (int x : m.path) {
-                            if (x > b) { any_suf = true; if (find_node_idx(sufs[j], x) < 0) { ok = false; break; } }
+                        if (cnt == 1) {
+                            if (is_pre) pre_c[ci][hit] += m.weight;
+                            else suf_c[ci][hit] += m.weight;
                         }
-                        if (ok && any_suf) { hit_s = j; ++cnt_s; }
-                    }
-                    if (cnt_s == 1) suf_c[ci][hit_s] += m.weight;
+                    };
+                    scan_side(true);
+                    scan_side(false);
                 }
 
+                // Include ALL cells with >= 1 UMI on each side (no U >= 2 drop!)
                 std::vector<int> vcells;
                 for (int ci = 0; ci < n_cells; ++ci) {
                     double sp = 0.0, ss = 0.0;
                     for (double v : pre_c[ci]) sp += v;
                     for (double v : suf_c[ci]) ss += v;
-                    if (sp >= 2.0 && ss >= 2.0) vcells.push_back(ci);
+                    if (sp >= 1.0 && ss >= 1.0) vcells.push_back(ci);
                 }
                 int nv = static_cast<int>(vcells.size());
                 if (nv < 5) { still_unphased.push_back(b); continue; }
 
-                std::vector<std::vector<double>> Pf(nv, std::vector<double>(Dp, 0.0));
-                std::vector<std::vector<double>> Qf(nv, std::vector<double>(Ds, 0.0));
-                double sum_p = 0.0, sum_q = 0.0;
+                std::vector<std::vector<double>> X(nv, std::vector<double>(Dp, 0.0));
+                std::vector<std::vector<double>> Y(nv, std::vector<double>(Ds, 0.0));
+                std::vector<double> np_c(nv, 0.0), ns_c(nv, 0.0);
+                std::vector<double> p_bar(Dp, 0.0), q_bar(Ds, 0.0);
+                double tot_p = 0.0, tot_q = 0.0;
                 for (int i = 0; i < nv; ++i) {
                     int ci = vcells[i];
-                    double sp = 0.0, ss = 0.0;
-                    for (double v : pre_c[ci]) sp += v;
-                    for (double v : suf_c[ci]) ss += v;
-                    for (int j = 0; j < Dp; ++j) { Pf[i][j] = pre_c[ci][j] / sp; sum_p += Pf[i][j]; }
-                    for (int j = 0; j < Ds; ++j) { Qf[i][j] = suf_c[ci][j] / ss; sum_q += Qf[i][j]; }
+                    for (int j = 0; j < Dp; ++j) { X[i][j] = pre_c[ci][j]; np_c[i] += X[i][j]; p_bar[j] += X[i][j]; }
+                    for (int k = 0; k < Ds; ++k) { Y[i][k] = suf_c[ci][k]; ns_c[i] += Y[i][k]; q_bar[k] += Y[i][k]; }
+                    tot_p += np_c[i]; tot_q += ns_c[i];
                 }
-                double mean_p = sum_p / (nv * Dp), mean_q = sum_q / (nv * Ds);
-                double var_p = 0.0, var_q = 0.0;
-                for (int i = 0; i < nv; ++i) {
-                    for (int j = 0; j < Dp; ++j) var_p += (Pf[i][j] - mean_p) * (Pf[i][j] - mean_p);
-                    for (int j = 0; j < Ds; ++j) var_q += (Qf[i][j] - mean_q) * (Qf[i][j] - mean_q);
-                }
-                if (std::sqrt(var_p / (nv * Dp)) < 0.05 || std::sqrt(var_q / (nv * Ds)) < 0.05) {
-                    still_unphased.push_back(b); continue;
-                }
+                for (int j = 0; j < Dp; ++j) p_bar[j] /= std::max(tot_p, 1.0);
+                for (int k = 0; k < Ds; ++k) q_bar[k] /= std::max(tot_q, 1.0);
+                int nz_p = 0, nz_q = 0;
+                for (int j = 0; j < Dp; ++j) if (p_bar[j] > 1e-4) ++nz_p;
+                for (int k = 0; k < Ds; ++k) if (q_bar[k] > 1e-4) ++nz_q;
+                if (nz_p < 2 || nz_q < 2) { still_unphased.push_back(b); continue; }
 
-                std::vector<std::vector<double>> M_hat(Dp, std::vector<double>(Ds, 0.0));
-                for (int k = 0; k < Ds; ++k) {
-                    std::vector<double> qk(nv);
-                    for (int i = 0; i < nv; ++i) qk[i] = Qf[i][k];
-                    auto mk = solve_nnls_col(Pf, qk, nv, Dp);
-                    for (int j = 0; j < Dp; ++j) M_hat[j][k] = mk[j];
-                }
-                for (int j = 0; j < Dp; ++j) {
-                    double rs = 0.0;
-                    for (int k = 0; k < Ds; ++k) rs += M_hat[j][k];
-                    for (int k = 0; k < Ds; ++k) M_hat[j][k] = (rs > 1e-12) ? (M_hat[j][k] / rs) : (1.0 / Ds);
-                }
-                double ss_res = 0.0, ss_tot = 0.0;
-                std::vector<double> q_col_mean(Ds, 0.0), p_col_mean(Dp, 0.0);
-                for (int k = 0; k < Ds; ++k) { for (int i = 0; i < nv; ++i) q_col_mean[k] += Qf[i][k]; q_col_mean[k] /= nv; }
-                for (int j = 0; j < Dp; ++j) { for (int i = 0; i < nv; ++i) p_col_mean[j] += Pf[i][j]; p_col_mean[j] /= nv; }
+                // Depth-stratified exchangeable permutation on centered cell proportions (immune to heavy-tailed depth heterogeneity!)
+                std::vector<std::vector<double>> Xc(nv, std::vector<double>(Dp, 0.0));
+                std::vector<std::vector<double>> Yc(nv, std::vector<double>(Ds, 0.0));
+                std::vector<double> p_mean_c(Dp, 0.0), q_mean_c(Ds, 0.0);
                 for (int i = 0; i < nv; ++i) {
-                    for (int k = 0; k < Ds; ++k) {
-                        double pred = 0.0;
-                        for (int j = 0; j < Dp; ++j) pred += Pf[i][j] * M_hat[j][k];
-                        ss_res += (Qf[i][k] - pred) * (Qf[i][k] - pred);
-                        ss_tot += (Qf[i][k] - q_col_mean[k]) * (Qf[i][k] - q_col_mean[k]);
-                    }
+                    for (int j = 0; j < Dp; ++j) p_mean_c[j] += X[i][j] / np_c[i];
+                    for (int k = 0; k < Ds; ++k) q_mean_c[k] += Y[i][k] / ns_c[i];
                 }
-                double r2_fit = 1.0 - (ss_res / std::max(ss_tot, 1e-12));
-
-                auto frob_cov = [&](const std::vector<int>& perm) -> double {
+                for (int j = 0; j < Dp; ++j) p_mean_c[j] /= nv;
+                for (int k = 0; k < Ds; ++k) q_mean_c[k] /= nv;
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) Xc[i][j] = (X[i][j] / np_c[i]) - p_mean_c[j];
+                    for (int k = 0; k < Ds; ++k) Yc[i][k] = (Y[i][k] / ns_c[i]) - q_mean_c[k];
+                }
+                // Group cells into contiguous matched-depth strata so Y_i rows are exchangeable within each stratum
+                std::vector<int> depth_ord(nv);
+                std::iota(depth_ord.begin(), depth_ord.end(), 0);
+                std::sort(depth_ord.begin(), depth_ord.end(), [&](int a, int c) {
+                    double da = np_c[a] + ns_c[a], dc = np_c[c] + ns_c[c];
+                    if (da != dc) return da < dc;
+                    return std::min(np_c[a], ns_c[a]) < std::min(np_c[c], ns_c[c]);
+                });
+                int strata_sz = (nv < 8) ? nv : std::min(16, std::max(4, nv / 8));
+                std::vector<std::pair<int, int>> strata;
+                for (int st = 0; st < nv; st += strata_sz) {
+                    int en = std::min(nv, st + strata_sz);
+                    if (!strata.empty() && en - st < 4) strata.back().second = en;
+                    else strata.push_back({st, en});
+                }
+                auto prop_cov_stat = [&](const std::vector<int>& perm) -> double {
                     double s2 = 0.0;
                     for (int j = 0; j < Dp; ++j) {
                         for (int k = 0; k < Ds; ++k) {
                             double c = 0.0;
-                            for (int i = 0; i < nv; ++i) c += (Pf[i][j] - p_col_mean[j]) * (Qf[perm[i]][k] - q_col_mean[k]);
-                            c /= nv;
+                            for (int i = 0; i < nv; ++i) c += Xc[i][j] * Yc[perm[i]][k];
                             s2 += c * c;
                         }
                     }
@@ -1486,28 +1682,139 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                 };
                 std::vector<int> id_perm(nv);
                 std::iota(id_perm.begin(), id_perm.end(), 0);
-                double obs_frob = frob_cov(id_perm);
+                double obs_stat = prop_cov_stat(id_perm);
                 std::vector<int> perm = id_perm;
+                std::vector<int> buf_ord = depth_ord;
                 uint64_t rng_st = static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(nv) * 9176ULL + 17ULL;
                 int exceed = 0;
                 for (int pi = 0; pi < n_perm; ++pi) {
-                    for (int i = nv - 1; i > 0; --i) {
-                        rng_st = rng_st * 6364136223846793005ULL + 1442695040888963407ULL;
-                        int sw = static_cast<int>((rng_st >> 33) % static_cast<uint64_t>(i + 1));
-                        std::swap(perm[i], perm[sw]);
+                    for (const auto& [st, en] : strata) {
+                        for (int i = en - 1; i > st; --i) {
+                            rng_st = rng_st * 6364136223846793005ULL + 1442695040888963407ULL;
+                            int sw = st + static_cast<int>((rng_st >> 33) % static_cast<uint64_t>(i - st + 1));
+                            std::swap(buf_ord[i], buf_ord[sw]);
+                        }
+                        for (int i = st; i < en; ++i) perm[depth_ord[i]] = buf_ord[i];
                     }
-                    if (frob_cov(perm) >= obs_frob - 1e-12) ++exceed;
+                    if (prop_cov_stat(perm) >= obs_stat - 1e-12) ++exceed;
                 }
                 double p_val = static_cast<double>(exceed + 1) / static_cast<double>(n_perm + 1);
-                if (p_val > alpha_bonf || r2_fit < 0.80) {
-                    still_unphased.push_back(b); continue;
+                if (p_val > alpha_bonf) { still_unphased.push_back(b); continue; }
+
+                // Joint Poisson-Multinomial EM fitting row-stochastic M (multi-start: identity, shifted, uniform)
+                auto run_pm_em = [&](const std::vector<std::vector<double>>& M_init, std::vector<std::vector<double>>& M_out) -> double {
+                    M_out = M_init;
+                    std::vector<std::vector<double>> P_c(nv, std::vector<double>(Dp, 0.0));
+                    for (int i = 0; i < nv; ++i) {
+                        for (int j = 0; j < Dp; ++j) P_c[i][j] = (X[i][j] + 0.01) / (np_c[i] + 0.01 * Dp);
+                    }
+                    std::vector<double> q_hat(Ds, 0.0);
+                    double ll = -1e18;
+                    for (int it = 0; it < 30; ++it) {
+                        std::vector<std::vector<double>> M_num(Dp, std::vector<double>(Ds, 1e-4));
+                        double new_ll = 0.0;
+                        for (int i = 0; i < nv; ++i) {
+                            for (int k = 0; k < Ds; ++k) {
+                                double s_qk = 1e-12;
+                                for (int j = 0; j < Dp; ++j) s_qk += P_c[i][j] * M_out[j][k];
+                                q_hat[k] = s_qk;
+                                if (Y[i][k] > 0.0) new_ll += Y[i][k] * std::log(s_qk);
+                            }
+                            for (int j = 0; j < Dp; ++j) {
+                                if (X[i][j] > 0.0) new_ll += X[i][j] * std::log(std::max(P_c[i][j], 1e-12));
+                            }
+                            double denom_p = np_c[i] + ns_c[i] + 1e-4 * Dp;
+                            for (int j = 0; j < Dp; ++j) {
+                                double add_y = 0.0;
+                                for (int k = 0; k < Ds; ++k) {
+                                    if (Y[i][k] <= 0.0) continue;
+                                    double r_cjk = (P_c[i][j] * M_out[j][k]) / q_hat[k];
+                                    double y_r = Y[i][k] * r_cjk;
+                                    add_y += y_r;
+                                    M_num[j][k] += y_r;
+                                }
+                                P_c[i][j] = (X[i][j] + add_y + 1e-4) / denom_p;
+                            }
+                        }
+                        for (int j = 0; j < Dp; ++j) {
+                            double rs = 0.0;
+                            for (int k = 0; k < Ds; ++k) rs += M_num[j][k];
+                            for (int k = 0; k < Ds; ++k) M_out[j][k] = M_num[j][k] / std::max(rs, 1e-12);
+                        }
+                        if (it > 3 && std::abs(new_ll - ll) < 1e-5) { ll = new_ll; break; }
+                        ll = new_ll;
+                    }
+                    return ll;
+                };
+
+                // Strictly nested conditional multinomial LLR on Y given fixed Jeffreys-smoothed p_hat(X)
+                // (never refits per-cell P_c on Y, eliminating incidental-parameter inflation on nulls)
+                std::vector<std::vector<double>> P_fix(nv, std::vector<double>(Dp, 0.0));
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) P_fix[i][j] = (X[i][j] + 0.5) / (np_c[i] + 0.5 * Dp);
                 }
+                double ll_y_null = 0.0;
+                for (int i = 0; i < nv; ++i)
+                    for (int k = 0; k < Ds; ++k)
+                        if (Y[i][k] > 0.0) ll_y_null += Y[i][k] * std::log(std::max(q_bar[k], 1e-12));
+                std::vector<std::vector<double>> M_nest(Dp, std::vector<double>(Ds, 0.0));
+                for (int j = 0; j < Dp; ++j) for (int k = 0; k < Ds; ++k) M_nest[j][k] = q_bar[k];
+                double ll_y_alt = ll_y_null;
+                for (int it = 0; it < 25; ++it) {
+                    std::vector<std::vector<double>> Mn(Dp, std::vector<double>(Ds, 1e-4));
+                    for (int i = 0; i < nv; ++i) {
+                        for (int k = 0; k < Ds; ++k) {
+                            if (Y[i][k] <= 0.0) continue;
+                            double qk = 1e-12;
+                            for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
+                            for (int j = 0; j < Dp; ++j) Mn[j][k] += Y[i][k] * (P_fix[i][j] * M_nest[j][k]) / qk;
+                        }
+                    }
+                    for (int j = 0; j < Dp; ++j) {
+                        double rs = 0.0; for (int k = 0; k < Ds; ++k) rs += Mn[j][k];
+                        for (int k = 0; k < Ds; ++k) M_nest[j][k] = Mn[j][k] / std::max(rs, 1e-12);
+                    }
+                    double nll_y = 0.0;
+                    for (int i = 0; i < nv; ++i)
+                        for (int k = 0; k < Ds; ++k)
+                            if (Y[i][k] > 0.0) {
+                                double qk = 1e-12;
+                                for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
+                                nll_y += Y[i][k] * std::log(qk);
+                            }
+                    if (it > 2 && std::abs(nll_y - ll_y_alt) < 1e-5) { ll_y_alt = nll_y; break; }
+                    ll_y_alt = nll_y;
+                }
+                double bic_pen = 0.5 * static_cast<double>((Dp - 1) * (Ds - 1)) * std::log(std::max(tot_q, 2.0));
+                if (ll_y_alt - ll_y_null <= bic_pen) { still_unphased.push_back(b); continue; }
+
+                std::vector<std::vector<double>> M_best;
+                double ll_best = -1e18;
+                int n_starts = std::min(std::max(Dp, Ds) + 1, 5);
+                for (int st = 0; st < n_starts; ++st) {
+                    std::vector<std::vector<double>> Mi(Dp, std::vector<double>(Ds, 0.1 / Ds));
+                    for (int j = 0; j < Dp; ++j) {
+                        if (st < std::max(Dp, Ds)) {
+                            Mi[j][(j + st) % Ds] += 0.9;
+                        } else {
+                            for (int k = 0; k < Ds; ++k) Mi[j][k] = q_bar[k];
+                        }
+                        double rs = 0.0;
+                        for (int k = 0; k < Ds; ++k) rs += Mi[j][k];
+                        for (int k = 0; k < Ds; ++k) Mi[j][k] /= rs;
+                    }
+                    std::vector<std::vector<double>> Mo;
+                    double l = run_pm_em(Mi, Mo);
+                    if (l > ll_best) { ll_best = l; M_best = std::move(Mo); }
+                }
+
+                (void)ll_best;
 
                 double tot_loc = 0.0;
                 for (double a : cur_abund) tot_loc += a;
                 std::vector<double> tot_pre(Dp, 0.0);
                 double tot_pre_sum = 0.0;
-                for (int ci : vcells) for (int j = 0; j < Dp; ++j) { tot_pre[j] += pre_c[ci][j]; tot_pre_sum += pre_c[ci][j]; }
+                for (int i = 0; i < nv; ++i) for (int j = 0; j < Dp; ++j) { tot_pre[j] += X[i][j]; tot_pre_sum += X[i][j]; }
                 tot_pre_sum = std::max(tot_pre_sum, 1.0);
                 std::vector<std::vector<int>> next_paths;
                 std::vector<double> next_abund;
@@ -1519,19 +1826,19 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                 }
                 for (int i = 0; i < Dp; ++i) {
                     std::vector<int> active_js;
-                    for (int j = 0; j < Ds; ++j) if (M_hat[i][j] >= 0.10) active_js.push_back(j);
+                    for (int j = 0; j < Ds; ++j) if (M_best[i][j] >= 0.10) active_js.push_back(j);
                     if (active_js.empty()) {
-                        int best_j = static_cast<int>(std::max_element(M_hat[i].begin(), M_hat[i].end()) - M_hat[i].begin());
+                        int best_j = static_cast<int>(std::max_element(M_best[i].begin(), M_best[i].end()) - M_best[i].begin());
                         active_js.push_back(best_j);
                     }
                     double sub_s = 0.0;
-                    for (int j : active_js) sub_s += M_hat[i][j];
+                    for (int j : active_js) sub_s += M_best[i][j];
                     for (int j : active_js) {
                         std::vector<int> comb = pres[i];
                         comb.push_back(b);
                         comb.insert(comb.end(), sufs[j].begin(), sufs[j].end());
                         next_paths.push_back(std::move(comb));
-                        next_abund.push_back(tot_loc * (tot_pre[i] / tot_pre_sum) * (M_hat[i][j] / std::max(sub_s, 1e-12)));
+                        next_abund.push_back(tot_loc * (tot_pre[i] / tot_pre_sum) * (M_best[i][j] / std::max(sub_s, 1e-12)));
                     }
                 }
                 cur_paths = std::move(next_paths);
@@ -1547,25 +1854,57 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         }
     }
 
+    // Empirical-Bayes per-cell MAP-EM for --cell-matrix (uses exact geometric K_ij and Gamma prior centered on bulk pi_bar)
     if (!sol.paths.empty()) {
         bool has_cells = false;
         for (const auto& m : meus) if (m.cell_id != 0) { has_cells = true; break; }
         if (has_cells) {
             size_t P = sol.paths.size();
             sol.cell_abundances.resize(P);
-            std::vector<double> zps(P, 1.0);
-            for (size_t j = 0; j < P; ++j) zps[j] = effective_path_length_3p(sol.paths[j], dag.lengths, dag.gamma_3p);
+            double sum_ab = 0.0;
+            for (double a : sol.abundances) sum_ab += std::max(0.0, a);
+            std::vector<double> pi_bar(P, 1.0 / static_cast<double>(P));
+            if (sum_ab > 1e-12) for (size_t j = 0; j < P; ++j) pi_bar[j] = std::max(0.0, sol.abundances[j]) / sum_ab;
+
+            std::map<std::tuple<std::vector<int>, std::vector<int>, uint8_t>, size_t> cls_idx;
+            for (size_t i = 0; i < M; ++i) cls_idx[{classes[i].path, classes[i].mate_path, classes[i].channel_id}] = i;
+
+            std::vector<std::vector<double>> final_K(P);
+            for (size_t j = 0; j < P; ++j) final_K[j] = build_K_col(sol.paths[j]);
+
+            std::unordered_map<uint32_t, std::vector<std::pair<size_t, double>>> cell_obs;
+            std::unordered_map<uint32_t, double> cell_N;
             for (const auto& m : meus) {
                 if (m.cell_id == 0) continue;
-                double denom = 0.0;
-                std::vector<double> nums(P, 0.0);
-                for (size_t j = 0; j < P; ++j) {
-                    double ku = subpath_kernel_unnorm(m, sol.paths[j], dag.lengths, dag.gamma_3p, ref_span_bp);
-                    if (ku > 0.0) { nums[j] = sol.abundances[j] * (ku / zps[j]); denom += nums[j]; }
+                auto it = cls_idx.find({m.path, m.mate_path, m.channel_id});
+                if (it != cls_idx.end()) {
+                    cell_obs[m.cell_id].push_back({it->second, m.weight});
+                    cell_N[m.cell_id] += m.weight;
                 }
-                if (denom > 1e-15) {
-                    for (size_t j = 0; j < P; ++j) if (nums[j] > 0.0) sol.cell_abundances[j][m.cell_id] += m.weight * (nums[j] / denom);
+            }
+            constexpr double kappa = 2.0;  // weakly informative Gamma empirical-Bayes concentration (mode N_c * pi_bar)
+            std::vector<double> th_c(P), acc(P);
+            for (const auto& [cid, obs] : cell_obs) {
+                double Nc = std::max(cell_N[cid], 1e-6);
+                for (size_t j = 0; j < P; ++j) th_c[j] = Nc * pi_bar[j];
+                double denom_scale = (kappa / Nc) + 1.0;
+                for (int it = 0; it < 15; ++it) {
+                    std::fill(acc.begin(), acc.end(), 0.0);
+                    for (const auto& [ci, w] : obs) {
+                        double lam_c = 1e-15;
+                        for (size_t j = 0; j < P; ++j) lam_c += final_K[j][ci] * th_c[j];
+                        double r = w / lam_c;
+                        for (size_t j = 0; j < P; ++j) if (final_K[j][ci] > 0.0) acc[j] += final_K[j][ci] * r;
+                    }
+                    double max_d = 0.0;
+                    for (size_t j = 0; j < P; ++j) {
+                        double nt = (kappa * pi_bar[j] + th_c[j] * acc[j]) / denom_scale;
+                        max_d = std::max(max_d, std::abs(nt - th_c[j]));
+                        th_c[j] = nt;
+                    }
+                    if (max_d < 1e-5 * Nc) break;
                 }
+                for (size_t j = 0; j < P; ++j) if (th_c[j] > 1e-6) sol.cell_abundances[j][cid] = th_c[j];
             }
         }
     }
@@ -1936,14 +2275,18 @@ static DeNovoStats run_denovo_pipeline(
     double d_raw = std::max(1000.0, hll_raw.estimate());
     double g_solid = std::max(2000.0, static_cast<double>(sub_solid_distinct) * 64.0);
 
-    // Guard: refuse noisy (>5% per-base error) raw long-read de novo cleanly
-    if (med_len >= 500 && sub_obs_total >= 500) {
-        double p_solid_21 = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_obs_total);
-        double eps_p0 = 1.0 - std::pow(std::max(p_solid_21, 1e-6), 1.0 / static_cast<double>(K_SKETCH));
-        if (eps_p0 > 0.05) {
-            stats.eps_hat = eps_p0;
-            stats.status = -7;
-            return stats;
+    // Guard: refuse noisy (>5% per-base error) raw long-read de novo when repeat depth is sufficient to identify error rate
+    // (single monotone condition: when sub_solid_distinct < 10 or mean_solid_obs < 2.0, error rate is unidentifiable from low coverage)
+    if (med_len >= 500 && sub_solid_distinct >= 10) {
+        double mean_solid_obs = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_solid_distinct);
+        if (mean_solid_obs >= 2.0 && sub_obs_total >= 500) {
+            double p_solid_21 = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_obs_total);
+            double eps_p0 = 1.0 - std::pow(std::max(p_solid_21, 1e-6), 1.0 / static_cast<double>(K_SKETCH));
+            if (eps_p0 > 0.05) {
+                stats.eps_hat = eps_p0;
+                stats.status = -7;
+                return stats;
+            }
         }
     }
 
@@ -2074,9 +2417,22 @@ static DeNovoStats run_denovo_pipeline(
     }
     double eps_hat = (err_den >= 500) ? std::max(0.002, std::min(0.10, static_cast<double>(err_num) / static_cast<double>(err_den))) : 0.005;
     if (use_bloom && n_kmer_total_obs >= 10000 && n_kmer_solid_obs < n_kmer_total_obs) {
-        double p_solid = static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_kmer_total_obs);
-        double eps_spec = 1.0 - std::pow(std::max(p_solid, 1e-6), 1.0 / static_cast<double>(k));
-        eps_hat = std::max(eps_hat, std::max(0.002, std::min(0.10, eps_spec)));
+        uint64_t n_solid_dist = 0;
+        for (const auto& e : table.slots) if (e.key != UINT64_MAX && e.total >= 2) ++n_solid_dist;
+        // Poisson truncated-mean singleton correction: E[C|C>=2] = mu*(1-e^-mu)/(1-(1+mu)*e^-mu); applied once solid depth >= 3
+        double r_mean = (n_solid_dist > 0) ? (static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_solid_dist)) : 0.0;
+        if (n_solid_dist >= 100 && r_mean >= 3.0) {
+            double mu = std::max(0.5, r_mean);
+            for (int it = 0; it < 10; ++it) {
+                double em = std::exp(-mu);
+                double denom = std::max(1e-9, 1.0 - em);
+                mu = std::max(0.1, r_mean * (1.0 - (1.0 + mu) * em) / denom);
+            }
+            double p_true_solid = std::max(0.1, 1.0 - std::exp(-mu));
+            double p_solid = static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_kmer_total_obs);
+            double eps_spec = 1.0 - std::pow(std::max(1e-6, std::min(1.0, p_solid / p_true_solid)), 1.0 / static_cast<double>(k));
+            eps_hat = std::max(eps_hat, std::max(0.002, std::min(0.10, eps_spec)));
+        }
     }
     stats.eps_hat = eps_hat;
 
@@ -2399,6 +2755,24 @@ static DeNovoStats run_denovo_pipeline(
         d.n_nodes = m; d.lengths.resize(m); d.edges.resize(m); d.in_edges.resize(m);
         d.is_start.assign(m, 0); d.is_end.assign(m, 0); d.node_seqs.resize(m);
         d.eps_hat = eps_hat; d.phi_disp = 0.05; d.alpha_fwer = 0.01; d.k_overlap = k; d.med_read_len_bp = static_cast<double>(med_len);
+        {
+            ChannelModel cm0;
+            size_t k_off = static_cast<size_t>(std::max(0, k - 1));
+            cm0.read_bp = static_cast<double>(med_len > k_off + 1 ? med_len - k_off : 1);
+            if (!len_res.empty()) {
+                constexpr int B = 16;
+                std::map<size_t, double> mb;
+                for (int b = 0; b < B; ++b) {
+                    size_t idx_l = std::min(len_res.size() - 1, static_cast<size_t>(((b + 0.5) / B) * len_res.size()));
+                    size_t eff_l = (len_res[idx_l] > k_off + 1) ? (len_res[idx_l] - k_off) : 1;
+                    mb[std::max<size_t>(1, eff_l)] += 1.0 / B;
+                }
+                for (const auto& kv : mb) cm0.bins.push_back({static_cast<double>(kv.first), kv.second});
+            } else {
+                cm0.bins.push_back({std::max(15.0, static_cast<double>(med_len)), 1.0});
+            }
+            d.ch_models.push_back(std::move(cm0));
+        }
         double loc_bp = 0.0;
         for (int i = 0; i < m; ++i) {
             int u = topo[i];
@@ -2428,7 +2802,7 @@ static DeNovoStats run_denovo_pipeline(
         }
     }
 
-    using MeuKey = std::pair<std::vector<int>, std::vector<int>>;
+    using MeuKey = std::tuple<std::vector<int>, std::vector<int>, uint8_t>;
     std::vector<std::map<MeuKey, double>> loc_agg_meus(n_loci);
     auto thread_one = [&](const std::string& r, int& out_lid, std::vector<int>& out_path) {
         out_lid = -1; out_path.clear();
@@ -2490,23 +2864,23 @@ static DeNovoStats run_denovo_pipeline(
                                     if (compat) {
                                         std::vector<int> merged(first.begin(), first.begin() + pos_join);
                                         merged.insert(merged.end(), second.begin(), second.end());
-                                        lbuf.push_back({lid1, {std::move(merged), {}}});
+                                        lbuf.push_back({lid1, {std::move(merged), {}, 1u}});
                                     } else {
-                                        lbuf.push_back({lid1, {first, {}}});
-                                        lbuf.push_back({lid1, {second, {}}});
+                                        lbuf.push_back({lid1, {first, {}, 0u}});
+                                        lbuf.push_back({lid1, {second, {}, 0u}});
                                     }
-                                } else lbuf.push_back({lid1, {first, second}});
-                            } else lbuf.push_back({lid1, {first, second}});
+                                } else lbuf.push_back({lid1, {first, second, 1u}});
+                            } else lbuf.push_back({lid1, {first, second, 1u}});
                         } else {
-                            if (lid1 >= 0 && !p1.empty()) lbuf.push_back({lid1, {p1, {}}});
-                            if (lid2 >= 0 && !p2.empty()) lbuf.push_back({lid2, {p2, {}}});
+                            if (lid1 >= 0 && !p1.empty()) lbuf.push_back({lid1, {p1, {}, 0u}});
+                            if (lid2 >= 0 && !p2.empty()) lbuf.push_back({lid2, {p2, {}, 0u}});
                         }
                     }
                 } else {
                     int lid = -1;
                     thread_one(c1[idx], lid, p1);
                     if (lid < 0 && add_rc) thread_one(revcomp_str(c1[idx]), lid, p1);
-                    if (lid >= 0 && !p1.empty()) lbuf.push_back({lid, {p1, {}}});
+                    if (lid >= 0 && !p1.empty()) lbuf.push_back({lid, {p1, {}, 0u}});
                 }
             }
         }
@@ -2525,7 +2899,7 @@ static DeNovoStats run_denovo_pipeline(
         loc_meus[lid].reserve(loc_agg_meus[lid].size());
         for (auto& kv : loc_agg_meus[lid]) {
             w_loc += kv.second;
-            loc_meus[lid].push_back({kv.first.first, kv.first.second, kv.second, 0u});
+            loc_meus[lid].push_back({std::get<0>(kv.first), std::get<1>(kv.first), kv.second, 0u, std::get<2>(kv.first)});
         }
         loc_agg_meus[lid].clear();
         if (w_loc >= 2.0) ++n_loci_surviving;

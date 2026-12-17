@@ -960,7 +960,8 @@ def test_v040_nh_multimapper_weighting_and_guide_gtf():
     with tempfile.TemporaryDirectory() as td:
         seq = list("A" * 3000)
         seq[300:302] = list("GT"); seq[598:600] = list("AG")
-        seq[900:902] = list("GT"); seq[1198:1200] = list("AG")
+        # Use a rare U12 AT-AC intron for intron 2 so unguided singleton rescue leaves it to -G annotation guidance
+        seq[900:902] = list("AT"); seq[1198:1200] = list("AC")
         fa = os.path.join(td, "g.fa")
         open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
         pysam.faidx(fa)
@@ -1135,3 +1136,256 @@ def test_v040_unique_ids_after_chimera_split_1200_genes_and_single_exon_parity()
         txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
         assert len(txs) == 1200
         assert len({t.transcript_id for t in txs}) == 1200
+
+
+def test_v050_validated_bundle_singleton_admission_and_isolation():
+    """Uncontradicted canonical 1-read intron inside a validated spliced locus is rescued; isolated 1-read locus is rejected."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 3000)
+        seq[300:302] = list("GT"); seq[598:600] = list("AG")
+        seq[900:902] = list("GT"); seq[1198:1200] = list("AG")
+        fa = os.path.join(td, "g.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        u = os.path.join(td, "u.bam"); b1 = os.path.join(td, "b1.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(10):
+                off = i % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"s1_{i}"; a.query_sequence = "A" * (450 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 60; a.cigar = [(0, 200 - off), (3, 300), (0, 250)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (450 - off)); a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            a2 = pysam.AlignedSegment()
+            a2.query_name = "s2_0"; a2.query_sequence = "A" * 200; a2.flag = 0; a2.reference_id = 0
+            a2.reference_start = 800; a2.mapping_quality = 60; a2.cigar = [(0, 100), (3, 300), (0, 100)]
+            a2.query_qualities = pysam.qualitystring_to_array("I" * 200); a2.set_tag("XS", "+"); a2.set_tag("NM", 0); out.write(a2)
+            for i in range(4):
+                r = pysam.AlignedSegment()
+                r.query_name = f"e3_{i}"; r.query_sequence = "A" * 150; r.flag = 0; r.reference_id = 0
+                r.reference_start = 1220 + i * 5; r.mapping_quality = 60; r.cigar = [(0, 150)]
+                r.query_qualities = pysam.qualitystring_to_array("I" * 150); r.set_tag("XS", "+"); r.set_tag("NM", 0); out.write(r)
+        pysam.sort("-o", b1, u); os.remove(u)
+        txs1 = assemble_reference(b1, os.path.join(td, "o1.gtf"), ref_fasta=fa)
+        assert any(len(t.exons) == 3 for t in txs1), f"Expected 3-exon rescued transcript, got {txs1}"
+
+        b2 = os.path.join(td, "b2.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            a2 = pysam.AlignedSegment()
+            a2.query_name = "iso"; a2.query_sequence = "A" * 200; a2.flag = 0; a2.reference_id = 0
+            a2.reference_start = 800; a2.mapping_quality = 60; a2.cigar = [(0, 100), (3, 300), (0, 100)]
+            a2.query_qualities = pysam.qualitystring_to_array("I" * 200); a2.set_tag("XS", "+"); a2.set_tag("NM", 0); out.write(a2)
+        pysam.sort("-o", b2, u); os.remove(u)
+        assert assemble_reference(b2, os.path.join(td, "o2.gtf"), ref_fasta=fa) == []
+
+
+def test_v050_oneoff_gtag_targeted_null_zero_fps():
+    """One-off GT-AG-targeted splice-gap nulls (1x and 5x depth, 2% gap rate) emit strictly 0 false transcripts."""
+    rng = np.random.default_rng(202605)
+    with tempfile.TemporaryDirectory() as td:
+        G = 100_000
+        seq = "".join(rng.choice(list("ACGT"), size=G))
+        gts = [i for i in range(200, G - 1000) if seq[i:i + 2] == "GT"]
+        ags = {i for i in range(300, G - 200) if seq[i - 2:i] == "AG"}
+        pairs = []
+        for g in gts:
+            for d in range(80, 500):
+                if (g + d) in ags:
+                    pairs.append((g, g + d)); break
+        rng.shuffle(pairs)
+        fa = os.path.join(td, "n.fa"); open(fa, "w").write(">chrN\n" + seq + "\n"); pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrN", "LN": G}]}
+        for depth in (1.0, 5.0):
+            u = os.path.join(td, "u.bam"); bam = os.path.join(td, "b.bam")
+            pi = 0
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                for i in range(int(depth * G / 100)):
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"r{i}"; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                    if rng.random() < 0.02 and pi < len(pairs):
+                        gs, ge = pairs[pi]; pi += 1
+                        a.reference_start = gs - 50; a.cigar = [(0, 50), (3, ge - gs), (0, 50)]
+                        a.query_sequence = seq[gs - 50:gs] + seq[ge:ge + 50]; a.set_tag("XS", "+")
+                    else:
+                        st = int(rng.integers(0, G - 100))
+                        a.reference_start = st; a.cigar = [(0, 100)]; a.query_sequence = seq[st:st + 100]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 100); a.set_tag("NM", 0); out.write(a)
+            pysam.sort("-o", bam, u); os.remove(u)
+            txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=2)
+            assert len(txs) == 0, f"GT-AG null depth={depth}x emitted {len(txs)} FPs"
+
+
+def test_v050_sparse_cross_cell_poisson_phasing_u2_and_null4():
+    """Joint Poisson-Multinomial EM phases a 2x2 bridge at U=2 UMIs/side (Uniform p_i, 200 cells) and abstains on null4."""
+    rng = np.random.default_rng(77)
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 4000)
+        for d, a in [(300, 1000), (700, 1000), (2000, 2300), (2000, 2800)]:
+            seq[d:d + 2] = list("GT"); seq[a - 2:a] = list("AG")
+        fa = os.path.join(td, "b.fa"); open(fa, "w").write(">chr1\n" + "".join(seq) + "\n"); pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+        bases = "ACGT"
+        for is_null in (False, True):
+            u = os.path.join(td, "u.bam"); bam = os.path.join(td, "b.bam")
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                rid = 0
+                for ci in range(200):
+                    cb = f"C{ci:06d}ACGTAC"
+                    p1 = rng.uniform(0.0, 1.0)
+                    for _ in range(2):
+                        is_a = rng.random() < p1
+                        a = pysam.AlignedSegment()
+                        a.query_name = f"u{rid}"; a.query_sequence = "A" * 160; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                        a.reference_start = 220 if is_a else 620; a.cigar = [(0, 80), (3, 700 if is_a else 300), (0, 80)]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", cb)
+                        a.set_tag("UB", "".join(bases[(rid >> (2 * d)) & 3] for d in range(12))); out.write(a); rid += 1
+                        is_sa = (rng.random() < 0.5) if is_null else (rng.random() < p1)
+                        b = pysam.AlignedSegment()
+                        b.query_name = f"d{rid}"; b.query_sequence = "A" * 160; b.flag = 0; b.reference_id = 0; b.mapping_quality = 60
+                        b.reference_start = 1920; b.cigar = [(0, 80), (3, 300 if is_sa else 800), (0, 80)]
+                        b.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        b.set_tag("XS", "+"); b.set_tag("NM", 0); b.set_tag("CB", cb)
+                        b.set_tag("UB", "".join(bases[(rid >> (2 * d)) & 3] for d in range(12))); out.write(b); rid += 1
+                for off in range(1050, 1900, 60):
+                    for k in range(3):
+                        m = pysam.AlignedSegment()
+                        m.query_name = f"m{rid}"; m.query_sequence = "A" * 120; m.flag = 0; m.reference_id = 0; m.mapping_quality = 60
+                        m.reference_start = off + k; m.cigar = [(0, 120)]
+                        m.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                        m.set_tag("XS", "+"); m.set_tag("NM", 0); out.write(m); rid += 1
+            pysam.sort("-o", bam, u); os.remove(u)
+            txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+            if is_null:
+                assert not any(t.cross_cell_phased for t in txs), "Falsely phased independent 4-isoform null!"
+            else:
+                assert any(t.cross_cell_phased for t in txs), "Failed to phase U=2 bridge!"
+                chains = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in txs}
+                assert chains == {((300, 1001), (2000, 2301)), ((700, 1001), (2000, 2801))}
+
+
+def test_v050_mapq0_ambiguous_multimapper_suppressed():
+    """MAPQ=0 ambiguous alignments (without NH tag) receive 0 Phred mapping weight."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 2000)
+        seq[300:302] = list("GT"); seq[598:600] = list("AG")
+        fa = os.path.join(td, "g.fa"); open(fa, "w").write(">chr1\n" + "".join(seq) + "\n"); pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 2000}]}
+        u = os.path.join(td, "u.bam"); bam = os.path.join(td, "mq0.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(30):
+                a = pysam.AlignedSegment()
+                a.query_name = f"r{i}"; a.query_sequence = "A" * 200; a.flag = 0; a.reference_id = 0
+                a.reference_start = 200; a.mapping_quality = 0; a.cigar = [(0, 100), (3, 300), (0, 100)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+        pysam.sort("-o", bam, u); os.remove(u)
+        assert assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa) == []
+
+
+def test_v050_singleton_admission_planted_gene_in_gtag_null():
+    """Planting a real 2-exon gene inside a 2% one-off GT-AG null (1x and 5x) produces 0 false spliced transcripts."""
+    rng = np.random.default_rng(1001)
+    with tempfile.TemporaryDirectory() as td:
+        G = 100_000
+        seq = list(rng.choice(list("ACGT"), size=G))
+        seq[50300:50302] = list("GT"); seq[50798:50800] = list("AG")
+        seq_s = "".join(seq)
+        gts = [i for i in range(200, G - 1000) if not (49000 < i < 52000) and seq_s[i:i + 2] == "GT"]
+        ags = {i for i in range(300, G - 200) if seq_s[i - 2:i] == "AG"}
+        pairs = []
+        for g in gts:
+            for d in range(80, 500):
+                if (g + d) in ags:
+                    pairs.append((g, g + d)); break
+        rng.shuffle(pairs)
+        fa = os.path.join(td, "n.fa"); open(fa, "w").write(">chrN\n" + seq_s + "\n"); pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrN", "LN": G}]}
+        for depth in (1.0, 5.0):
+            u = os.path.join(td, "u.bam"); bam = os.path.join(td, "b.bam")
+            pi = 0
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                for i in range(int(depth * G / 100)):
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"r{i}"; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                    if rng.random() < 0.02 and pi < len(pairs):
+                        gs, ge = pairs[pi]; pi += 1
+                        a.reference_start = gs - 50; a.cigar = [(0, 50), (3, ge - gs), (0, 50)]
+                        a.query_sequence = seq_s[gs - 50:gs] + seq_s[ge:ge + 50]; a.set_tag("XS", "+")
+                    else:
+                        st = int(rng.integers(0, G - 100))
+                        a.reference_start = st; a.cigar = [(0, 100)]; a.query_sequence = seq_s[st:st + 100]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 100); a.set_tag("NM", 0); out.write(a)
+                for i in range(12):
+                    off = (i % 6) * 10
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"g{i}"; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                    a.reference_start = 50100 + off; a.cigar = [(0, 200 - off), (3, 500), (0, 200)]
+                    a.query_sequence = "A" * (400 - off); a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            pysam.sort("-o", bam, u); os.remove(u)
+            txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=2)
+            fp_spliced = [t for t in txs if len(t.exons) > 1 and tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) != ((50300, 50801),)]
+            assert len(fp_spliced) == 0, f"Planted-gene GT-AG null depth={depth}x emitted {len(fp_spliced)} false spliced txs"
+
+
+def test_v050_depth_heterogeneous_cross_cell_null_calibrated():
+    """Depth-heterogeneous independent null (Pareto depth, independent p,q ~ U(0,1), 200 cells) stays calibrated (<= 2/40)."""
+    bases = "ACGT"
+    fp = 0
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 4000)
+        for d, a in [(300, 1000), (700, 1000), (2000, 2300), (2000, 2800)]:
+            seq[d:d + 2] = list("GT"); seq[a - 2:a] = list("AG")
+        fa = os.path.join(td, "b.fa"); open(fa, "w").write(">chr1\n" + "".join(seq) + "\n"); pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+        for seed in range(40):
+            rng = np.random.default_rng(9000 + seed)
+            u = os.path.join(td, "u.bam"); bam = os.path.join(td, "b.bam")
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                rid = 0
+                for ci in range(200):
+                    cb = f"C{ci:06d}ACGTAC"
+                    dep = min(1 + int(rng.pareto(1.2) * 2), 60)
+                    p = rng.uniform(); q = rng.uniform()
+                    for _ in range(dep):
+                        is_a = rng.random() < p
+                        a = pysam.AlignedSegment()
+                        a.query_name = f"u{rid}"; a.query_sequence = "A" * 160; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                        a.reference_start = 220 if is_a else 620; a.cigar = [(0, 80), (3, 700 if is_a else 300), (0, 80)]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", cb)
+                        a.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12))); out.write(a); rid += 1
+                    for _ in range(dep):
+                        is_sa = rng.random() < q
+                        b = pysam.AlignedSegment()
+                        b.query_name = f"d{rid}"; b.query_sequence = "A" * 160; b.flag = 0; b.reference_id = 0; b.mapping_quality = 60
+                        b.reference_start = 1920; b.cigar = [(0, 80), (3, 300 if is_sa else 800), (0, 80)]
+                        b.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        b.set_tag("XS", "+"); b.set_tag("NM", 0); b.set_tag("CB", cb)
+                        b.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12))); out.write(b); rid += 1
+                for off in range(1050, 1900, 60):
+                    for k in range(3):
+                        m = pysam.AlignedSegment()
+                        m.query_name = f"m{rid}"; m.query_sequence = "A" * 120; m.flag = 0; m.reference_id = 0; m.mapping_quality = 60
+                        m.reference_start = off + k; m.cigar = [(0, 120)]
+                        m.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                        m.set_tag("XS", "+"); m.set_tag("NM", 0); out.write(m); rid += 1
+            pysam.sort("-o", bam, u); os.remove(u)
+            txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+            if any(t.cross_cell_phased for t in txs):
+                fp += 1
+    assert fp <= 2, f"Depth-heterogeneous independent null falsely phased {fp}/40 (expected <= 2)"
+
+
+def test_v050_low_cov_zero_repeat_hifi_not_refused():
+    """200 error-free 1.5-kb reads seen once each (0 repeated k-mers) are never falsely refused as noisy."""
+    rng = np.random.default_rng(3)
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "hifi.fq")
+        with open(fq, "w") as f:
+            for i in range(200):
+                s = "".join(rng.choice(list("ACGT"), size=1500))
+                f.write(f"@r{i}\n{s}\n+\n{'I' * 1500}\n")
+        res = assemble_denovo(fq, os.path.join(td, "o.fa"), threads=2, stranded="forward")
+        assert res.n_transcripts == 0

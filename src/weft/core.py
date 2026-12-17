@@ -598,38 +598,157 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
     if s_l0 > 1.0:
         lam0 /= s_l0
 
-    obs_len_w: Dict[int, float] = defaultdict(float)
+    def _ov_delta(lbp: float) -> float:
+        return min(5.0, max(1.0, math.floor(lbp * 0.5)))
+
+    def _exp_int(lo: float, hi: float, lrem: float) -> float:
+        if hi <= lo:
+            return 0.0
+        if gamma <= 1e-9:
+            return hi - lo
+        wl = max(0.0, lrem - hi)
+        wh = max(wl, lrem - lo)
+        return (math.exp(-gamma * wl) - math.exp(-gamma * wh)) / gamma
+
+    def _find_sub(sub: Tuple[int, ...], full: Tuple[int, ...]) -> int:
+        ms, nf = len(sub), len(full)
+        if ms == 0 or ms > nf:
+            return -1
+        for i in range(nf - ms + 1):
+            if full[i:i + ms] == sub:
+                return i
+        return -1
+
+    hist_f: Dict[int, float] = defaultdict(float)
+    r_sum, r_w = 0.0, 0.0
     for m in classes:
-        obs_len_w[len(m.path)] += m.weight
+        Ss = sum(float(dag.lengths[v]) for v in m.path)
+        la, lb = float(dag.lengths[m.path[0]]), float(dag.lengths[m.path[-1]])
+        fe = max(1.0, 0.5 * la) if len(m.path) == 1 else max(1.0, Ss - 0.5 * (la + lb))
+        if m.mate_path:
+            S2 = sum(float(dag.lengths[v]) for v in m.mate_path)
+            r2 = max(1.0, 0.5 * float(dag.lengths[m.mate_path[0]])) if len(m.mate_path) == 1 else max(1.0, S2 - 0.5 * (float(dag.lengths[m.mate_path[0]]) + float(dag.lengths[m.mate_path[-1]])))
+            re = max(1.0, 0.5 * (fe + r2))
+            r_sum += re * m.weight; r_w += m.weight
+            u_src, v_dst = m.path[-1], m.mate_path[0]
+            gap_bp = 0.0
+            if v_dst > u_src:
+                dist = [1e18] * (v_dst - u_src + 1); dist[0] = 0.0
+                for u in range(u_src, v_dst):
+                    du = dist[u - u_src]
+                    if du >= 1e17: continue
+                    for nx in dag.edges.get(u, []):
+                        if nx > v_dst: continue
+                        nd = du + (0.0 if nx == v_dst else float(dag.lengths[nx]))
+                        if nd < dist[nx - u_src]: dist[nx - u_src] = nd
+                if dist[v_dst - u_src] < 1e17: gap_bp = dist[v_dst - u_src]
+            fe = max(re + 20.0, 2.0 * re + gap_bp)
+        else:
+            r_sum += fe * m.weight; r_w += m.weight
+        fb = max(1, int(math.floor(fe / 10.0 + 0.5)) * 10)
+        hist_f[fb] += m.weight
+    read_bp_inf = (r_sum / r_w) if r_w > 0.0 else 150.0
+    if not hist_f:
+        bins_inf = [(150.0, 1.0)]
+    elif len(hist_f) <= 16:
+        bins_inf = [(float(k), v / max(W_total, 1e-12)) for k, v in sorted(hist_f.items())]
+    else:
+        items_h = sorted(hist_f.items())
+        qb: Dict[int, float] = defaultdict(float)
+        cum, idx_h = 0.0, 0
+        for b in range(16):
+            target = ((b + 0.5) / 16.0) * W_total
+            while idx_h + 1 < len(items_h) and cum + items_h[idx_h][1] < target:
+                cum += items_h[idx_h][1]; idx_h += 1
+            qb[items_h[idx_h][0]] += 1.0 / 16.0
+        bins_inf = [(float(k), v) for k, v in sorted(qb.items())]
+    ref_span_bp = read_bp_inf
 
     def _build_K(p: Tuple[int, ...]) -> np.ndarray:
-        zp = _path_Z(p, dag.lengths, gamma)
-        col = np.array([_subpath_kernel_unnorm(m, p, dag.lengths, gamma, ref_span_bp) / zp for m in classes], dtype=float)
-        tm = 0.0
-        for Lw in obs_len_w:
-            if Lw <= len(p):
-                for st in range(len(p) - Lw + 1):
-                    d3 = sum(float(dag.lengths[x]) for x in p[st + Lw:])
-                    sl = float(dag.lengths[p[st]]) if Lw == 1 else min(ref_span_bp, float(dag.lengths[p[st]]) + float(dag.lengths[p[st + Lw - 1]]))
-                    tm += (sl * (math.exp(-gamma * d3) if gamma > 1e-9 else 1.0)) / zp
-        norm = max(tm, float(col.sum()), 1e-12)
+        col = np.zeros(M, dtype=float)
+        Kp = len(p)
+        S = [0.0] * (Kp + 1)
+        for j in range(Kp):
+            S[j + 1] = S[j] + float(dag.lengths[p[j]])
+        Lp = S[Kp]
+        c_cut = [0.0] * (Kp + 1); d_cut = [0.0] * (Kp + 1)
+        c_cut[Kp] = Lp; d_cut[Kp] = Lp
+        for j in range(1, Kp):
+            lp_j = float(dag.lengths[p[j - 1]]); lc_j = float(dag.lengths[p[j]])
+            dp = 0.5 if dag.k_overlap > 0 else _ov_delta(lp_j)
+            dc = 0.5 if dag.k_overlap > 0 else _ov_delta(lc_j)
+            c_cut[j] = S[j] - min(dp, 0.5 * lp_j)
+            d_cut[j] = S[j] + min(dc, 0.5 * lc_j)
+        for i, m in enumerate(classes):
+            a1 = _find_sub(m.path, p)
+            if a1 < 0:
+                continue
+            b1 = a1 + len(m.path) - 1
+            pr = 0.0
+            if not m.mate_path:
+                is_full = (a1 == 0 and b1 == Kp - 1)
+                for f, pi in bins_inf:
+                    if f >= Lp:
+                        if is_full:
+                            pr += pi
+                        continue
+                    lrem = Lp - f
+                    xl = max(0.0, c_cut[a1], d_cut[b1] - f)
+                    xh = min(lrem, c_cut[a1 + 1], d_cut[b1 + 1] - f)
+                    if xh > xl:
+                        z = (1.0 - math.exp(-gamma * lrem)) / gamma if gamma > 1e-9 else lrem
+                        pr += pi * _exp_int(xl, xh, lrem) / max(z, 1e-12)
+            else:
+                a2 = _find_sub(m.mate_path, p)
+                if a2 < 0 or a1 > a2:
+                    continue
+                b2 = a2 + len(m.mate_path) - 1
+                rl = read_bp_inf
+                x1l = max(c_cut[a1], d_cut[b1] - rl); x1h = min(c_cut[a1 + 1], d_cut[b1 + 1] - rl)
+                x2l = max(c_cut[a2], d_cut[b2] - rl); x2h = min(c_cut[a2 + 1], d_cut[b2 + 1] - rl)
+                if x1h <= x1l or x2h <= x2l:
+                    continue
+                for f, pi in bins_inf:
+                    if f <= rl:
+                        continue
+                    if f >= Lp:
+                        if a1 == 0 and b2 == Kp - 1 and d_cut[b1] < rl <= d_cut[b1 + 1] and c_cut[a2] <= Lp - rl < c_cut[a2 + 1]:
+                            pr += pi
+                        continue
+                    lrem = Lp - f
+                    sh = f - rl
+                    xl = max(0.0, x1l, x2l - sh); xh = min(lrem, x1h, x2h - sh)
+                    if xh > xl:
+                        z = (1.0 - math.exp(-gamma * lrem)) / gamma if gamma > 1e-9 else lrem
+                        pr += pi * _exp_int(xl, xh, lrem) / max(z, 1e-12)
+            col[i] = pr
+        norm = max(1.0, float(col.sum()))
         return col / norm
 
     def _fit_em(K_cols: List[np.ndarray]) -> Tuple[np.ndarray, float]:
         K = len(K_cols)
-        if K == 0:
+        use_nb = dag.phi_disp > 1e-6
+        if K == 0 and not use_nb:
             return np.zeros(0), W_total
-        K_mat = np.column_stack(K_cols)
-        theta = np.full(K, W_total / max(K, 1), dtype=float)
-        th0 = max(1e-3 * W_total, 1e-6)
+        K_mat = np.column_stack(K_cols) if K > 0 else np.zeros((M, 0), dtype=float)
+        theta = np.full(K, W_total / float(K + 1), dtype=float)
+        th0 = max(W_total, 1e-3) if K == 0 else max(W_total * 0.01, 1e-3)
+        r_nb = (1.0 / dag.phi_disp) if use_nb else 0.0
+        u_j = np.maximum(0.0, 1.0 - K_mat.sum(axis=0)) if (use_nb and K > 0) else np.zeros(K)
+        u0 = max(0.0, 1.0 - min(1.0, float(lam0.sum()))) if use_nb else 0.0
         for _ in range(120):
-            lam = np.maximum(th0 * lam0 + K_mat @ theta, 1e-15)
-            r = y / lam
-            new_th = np.maximum(theta * (K_mat.T @ r), 0.0)
-            new_th0 = max(th0 * float(lam0 @ r), 0.0)
-            diff = float(np.sum(np.abs(new_th - theta))) + abs(new_th0 - th0)
+            lam = np.maximum(th0 * lam0 + (K_mat @ theta if K > 0 else 0.0), 1e-15)
+            ratio = y / lam
+            if use_nb:
+                dw = (y + r_nb) / (lam + r_nb)
+                new_th = np.maximum(theta * ((K_mat.T @ ratio) / np.maximum(K_mat.T @ dw + u_j, 1e-15)), 0.0) if K > 0 else theta
+                new_th0 = max(th0 * (float(lam0 @ ratio) / max(float(lam0 @ dw) + u0, 1e-15)), 0.0)
+            else:
+                new_th = np.maximum(theta * (K_mat.T @ ratio), 0.0)
+                new_th0 = max(th0 * float(lam0 @ ratio), 0.0)
+            diff = (float(np.max(np.abs(new_th - theta))) if K > 0 else 0.0) + abs(new_th0 - th0)
             theta, th0 = new_th, new_th0
-            if diff < 1e-7 * (W_total + 1.0):
+            if diff < 1e-7 * max(1.0, W_total):
                 break
         return theta, th0
 
@@ -637,30 +756,26 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
         lam = np.maximum(th0 * lam0 + (np.column_stack(K_cols) @ theta if K_cols else 0.0), 1e-15)
         if dag.phi_disp > 1e-6:
             r_nb = 1.0 / dag.phi_disp
-            ll_obs = float(np.sum(y * np.log(lam) - (y + r_nb) * np.log(lam + r_nb)))
+            ll_obs = float(np.sum(y * np.log(lam / (lam + r_nb)) + r_nb * np.log(r_nb / (lam + r_nb))))
+            unobs = sum(float(theta[j]) * max(0.0, 1.0 - float(K_cols[j].sum())) for j in range(len(K_cols)))
+            unobs += th0 * max(0.0, 1.0 - min(1.0, float(lam0.sum())))
+            nll = -(ll_obs - max(0.0, unobs))
         else:
-            ll_obs = float(np.sum(y * np.log(lam) - lam))
-        unobs = sum(float(theta[j]) * max(0.0, 1.0 - float(K_cols[j].sum())) for j in range(len(K_cols)))
-        unobs += th0 * max(0.0, 1.0 - min(1.0, float(lam0.sum())))
-        nll = -(ll_obs - unobs)
+            nll = -(float(np.sum(y * np.log(lam))) - (th0 + float(np.sum(theta))))
         if not paths:
             return nll
         sc = dag.set_struct_bits(paths)
         P_k = len(paths)
+        ef_w = 1.0 / np.maximum(lam * (1.0 + dag.phi_disp * lam), 1e-12)
+        Km = np.column_stack(K_cols)
+        bic_fb = 0.5 * P_k * math.log(max(max(W_total, 2.0), math.e))
         if P_k <= 64:
-            inv_l2 = y / np.maximum(lam * lam, 1e-24)
-            if dag.phi_disp > 1e-6:
-                r_nb = 1.0 / dag.phi_disp
-                inv_l2 = inv_l2 - (y + r_nb) / np.maximum((lam + r_nb) ** 2, 1e-24)
-            inv_l2 = np.maximum(inv_l2, 0.0)
-            Km = np.column_stack(K_cols)
-            FIM = (Km.T * inv_l2) @ Km
-            FIM_sc = FIM * ((W_total ** 2) / (2.0 * math.pi)) + np.eye(P_k) * 1e-6
+            FIM_sc = ((Km.T * ef_w) @ Km) * np.outer(theta, theta) + np.eye(P_k)
             sign, ld = np.linalg.slogdet(FIM_sc)
-            comp = 0.5 * float(ld) if sign > 0 else 0.5 * P_k * math.log(max(W_total, math.e))
-            comp = max(comp, 0.5 * P_k * math.log(max(W_total, math.e)))
+            comp = 0.5 * float(ld) if (sign > 0 and ld >= 0.0) else bic_fb
         else:
-            comp = 0.5 * P_k * math.log(max(W_total, math.e))
+            diag = np.sum((Km * Km) * ef_w[:, None], axis=0) * (theta * theta)
+            comp = 0.5 * float(np.sum(np.log(1.0 + diag)))
         return nll + sc + comp
 
     # Build Python reference matching C++ SubpathAutomaton (cap = 12!)
@@ -796,17 +911,22 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
         return best_p, best_r - 1.0
 
     # Forward Column Generation (256 self-stopping steps + dual DP/full-length proposal, Python reference matching C++!)
-    null_mdl = _mdl([], [], np.zeros(0), W_total)
+    _, null_th0 = _fit_em([])
+    null_mdl = _mdl([], [], np.zeros(0), null_th0)
     cur_mdl = null_mdl
     active_paths: List[Tuple[int, ...]] = []
     active_set: Set[Tuple[int, ...]] = set()
     K_cols: List[np.ndarray] = []
     theta = np.zeros(0)
-    th0 = W_total
+    th0 = null_th0
 
     for _ in range(256):
         lam = np.maximum(th0 * lam0 + (np.column_stack(K_cols) @ theta if K_cols else 0.0), 1e-15)
-        ratios = y / lam
+        if dag.phi_disp > 1e-6:
+            r_nb = 1.0 / dag.phi_disp
+            ratios = (r_nb * y + lam * lam) / (lam * (lam + r_nb))
+        else:
+            ratios = y / lam
         p_dp, mg = _price(ratios, active_set)
         proposals: List[Tuple[int, ...]] = []
         if p_dp is not None and mg > -0.999:
