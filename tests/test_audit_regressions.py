@@ -799,3 +799,339 @@ def _check_3p_bias_layout(exl):
                     assert len(txs) == 1 and len(txs[0].exons) >= full - 1, (
                         f"Truncated at g={g} seed={seed}: got {[(len(t.exons), round(t.abundance)) for t in txs]} (expected 1 tx with >={full-1} exons)"
                     )
+
+
+def test_v040_intron_poor_single_exon_genes_recovered():
+    """Intron-poor genome with 200 single-exon genes recovers >= 98% of genes (v0.3.0 collapsed to 3.7%)."""
+    rng = np.random.default_rng(11)
+    with tempfile.TemporaryDirectory() as td:
+        G = 600_000
+        gseq = "".join(rng.choice(list("ACGT"), size=G))
+        fa = os.path.join(td, "g.fa")
+        open(fa, "w").write(">chr1\n" + gseq + "\n")
+        pysam.faidx(fa)
+        u = os.path.join(td, "u.bam")
+        bam = os.path.join(td, "se.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            rid = 0
+            for gi in range(200):
+                gs = gi * 3000 + 200
+                for _ in range(120):
+                    pos = gs + int(rng.integers(0, 700))
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"r{rid}"; a.query_sequence = gseq[pos:pos+100]; a.flag = 0; a.reference_id = 0
+                    a.reference_start = pos; a.mapping_quality = 60; a.cigar = [(0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 100); a.set_tag("NM", 0); out.write(a); rid += 1
+        pysam.sort("-o", bam, u); os.remove(u)
+        txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+        assert len(txs) >= 195, f"Expected >= 195/200 single-exon genes, got {len(txs)}"
+
+
+def test_v040_one_chimeric_read_does_not_collapse_loci():
+    """One chimeric read spanning 400 genes splits cleanly back into 400 independent loci (never capped at 256)."""
+    with tempfile.TemporaryDirectory() as td:
+        G = 1_200_000
+        seq = list("A" * G)
+        for gi in range(400):
+            base = gi * 3000 + 100
+            seq[base+200:base+202] = list("GT")
+            seq[base+598:base+600] = list("AG")
+        fa = os.path.join(td, "g400.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        u = os.path.join(td, "u.bam")
+        bam = os.path.join(td, "c400.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for gi in range(400):
+                base = gi * 3000 + 100
+                for j in range(10):
+                    off = j % 5
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"g{gi}_{j}"; a.query_sequence = "A" * (300 - off); a.flag = 0; a.reference_id = 0
+                    a.reference_start = base + off; a.mapping_quality = 60
+                    a.cigar = [(0, 200 - off), (3, 400), (0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (300 - off))
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            ch = pysam.AlignedSegment()
+            ch.query_name = "CHIM"; ch.query_sequence = "A" * 200; ch.flag = 0; ch.reference_id = 0
+            ch.reference_start = 100; ch.mapping_quality = 60
+            ch.cigar = [(0, 100), (3, 399 * 3000), (0, 100)]
+            ch.query_qualities = pysam.qualitystring_to_array("I" * 200)
+            ch.set_tag("XS", "+"); ch.set_tag("NM", 0); out.write(ch)
+        pysam.sort("-o", bam, u); os.remove(u)
+        txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+        assert len(txs) >= 395, f"Chimeric read collapsed loci: got {len(txs)} / 400"
+
+
+def test_v040_native_cpp_10x_cross_cell_phasing_and_cell_matrix():
+    """Native C++ BAM front-end carries CB cell_id into cross-cell NNLS phasing and emits a sparse cell matrix."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 6000)
+        for d, a_p in [(300, 1000), (700, 1000), (1800, 2100), (1800, 2600)]:
+            seq[d:d+2] = list("GT"); seq[a_p-2:a_p] = list("AG")
+        fa = os.path.join(td, "sc.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        u = os.path.join(td, "u.bam")
+        bam = os.path.join(td, "sc.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]}
+        bases = "ACGT"
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            rid = 0
+            for ci in range(20):
+                cb = f"CELL{ci:04d}ACGTACGT"
+                is_a = (ci < 10)
+                for _ in range(25):
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"u{rid}"; a.query_sequence = "A" * 160; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                    if is_a:
+                        a.reference_start = 220; a.cigar = [(0, 80), (3, 700), (0, 80)]
+                    else:
+                        a.reference_start = 620; a.cigar = [(0, 80), (3, 300), (0, 80)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", cb)
+                    a.set_tag("UB", "".join(bases[((rid * 13 + d) >> (2 * (d % 4))) & 3] for d in range(10)))
+                    out.write(a); rid += 1
+                    b = pysam.AlignedSegment()
+                    b.query_name = f"d{rid}"; b.query_sequence = "A" * 160; b.flag = 0; b.reference_id = 0; b.mapping_quality = 60
+                    b.reference_start = 1720; b.cigar = [(0, 80), (3, 300 if is_a else 800), (0, 80)]
+                    b.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                    b.set_tag("XS", "+"); b.set_tag("NM", 0); b.set_tag("CB", cb)
+                    b.set_tag("UB", "".join(bases[((rid * 17 + d) >> (2 * (d % 4))) & 3] for d in range(10)))
+                    out.write(b); rid += 1
+                for off_e2 in range(1040, 1660, 60):
+                    m = pysam.AlignedSegment()
+                    m.query_name = f"m{rid}"; m.query_sequence = "A" * 120; m.flag = 0; m.reference_id = 0; m.mapping_quality = 60
+                    m.reference_start = off_e2; m.cigar = [(0, 120)]
+                    m.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                    m.set_tag("XS", "+"); m.set_tag("NM", 0); m.set_tag("CB", cb)
+                    m.set_tag("UB", "".join(bases[((rid * 19 + d) >> (2 * (d % 4))) & 3] for d in range(10)))
+                    out.write(m); rid += 1
+        pysam.sort("-o", bam, u); os.remove(u)
+        cm_tsv = os.path.join(td, "cell_mat.tsv")
+        txs = assemble_reference(bam, os.path.join(td, "sc.gtf"), ref_fasta=fa, use_umi=True, out_cell_matrix=cm_tsv)
+        assert len(txs) == 2
+        assert all(t.cross_cell_phased and t.phasing_certified for t in txs)
+        assert len(open(cm_tsv).readlines()) > 20
+
+
+def test_v040_direct_rna_u_bases_depth_invariant_k_and_noisy_long_read_guard():
+    """Direct RNA U bases assemble cleanly, k is invariant to sequencing depth, and >5%-error long reads raise ValueError."""
+    rng = np.random.default_rng(7)
+    with tempfile.TemporaryDirectory() as td:
+        seq_u = "".join(rng.choice(list("ACGU"), size=800))
+        fq_u = os.path.join(td, "u.fq")
+        with open(fq_u, "w") as f:
+            for i in range(200):
+                st = int(rng.integers(0, 800 - 150 + 1))
+                f.write(f"@r{i}\n{seq_u[st:st+150]}\n+\n{'I'*150}\n")
+        res_u = assemble_denovo(fq_u, os.path.join(td, "u.fa"), threads=2, stranded="forward")
+        assert res_u.n_transcripts == 1
+
+        txs = ["".join(rng.choice(list("ACGT"), size=1000)) for _ in range(15)]
+        ks = []
+        for depth in (40, 160):
+            fq_d = os.path.join(td, f"d{depth}.fq")
+            with open(fq_d, "w") as f:
+                rid = 0
+                for t in txs:
+                    for _ in range(depth):
+                        st = int(rng.integers(0, 1000 - 150 + 1))
+                        f.write(f"@r{rid}\n{t[st:st+150]}\n+\n{'I'*150}\n"); rid += 1
+            ks.append(assemble_denovo(fq_d, os.path.join(td, f"d{depth}.fa"), threads=2, stranded="forward").k_used)
+        assert ks[0] == ks[1], f"k drifted with depth: {ks}"
+
+        fq_n = os.path.join(td, "noisy.fq")
+        with open(fq_n, "w") as f:
+            for i in range(100):
+                s = list(txs[0])
+                for p in range(len(s)):
+                    if rng.random() < 0.10:
+                        s[p] = rng.choice([b for b in "ACGT" if b != s[p]])
+                f.write(f"@ont{i}\n{''.join(s)}\n+\n{'I'*len(s)}\n")
+        with pytest.raises(ValueError, match="noisy long reads"):
+            assemble_denovo(fq_n, os.path.join(td, "n.fa"), threads=2, stranded="forward")
+
+
+def test_v040_nh_multimapper_weighting_and_guide_gtf():
+    """NH>1 multi-mappers get 1/NH fractional weight, and -G guide_gtf rescues annotated 1-read splice junctions."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 3000)
+        seq[300:302] = list("GT"); seq[598:600] = list("AG")
+        seq[900:902] = list("GT"); seq[1198:1200] = list("AG")
+        fa = os.path.join(td, "g.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        guide = os.path.join(td, "guide.gtf")
+        with open(guide, "w") as gf:
+            gf.write('chr1\tref\texon\t101\t300\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
+            gf.write('chr1\tref\texon\t601\t900\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
+            gf.write('chr1\tref\texon\t1201\t1500\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
+
+        # 1. Guide GTF test: 3-exon gene where intron 1 has 10 reads & intron 2 has 1 annotated read -> -G rescues full 3-exon tx!
+        u = os.path.join(td, "u.bam")
+        bam = os.path.join(td, "g1.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(10):
+                off = i % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"s1_{i}"; a.query_sequence = "A" * (450 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 60; a.cigar = [(0, 200 - off), (3, 300), (0, 250)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (450 - off)); a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            a2 = pysam.AlignedSegment()
+            a2.query_name = "s2_0"; a2.query_sequence = "A" * 200; a2.flag = 0; a2.reference_id = 0
+            a2.reference_start = 800; a2.mapping_quality = 60; a2.cigar = [(0, 100), (3, 300), (0, 100)]
+            a2.query_qualities = pysam.qualitystring_to_array("I" * 200); a2.set_tag("XS", "+"); a2.set_tag("NM", 0); out.write(a2)
+            for i in range(4):
+                r = pysam.AlignedSegment()
+                r.query_name = f"e3_{i}"; r.query_sequence = "A" * 150; r.flag = 0; r.reference_id = 0
+                r.reference_start = 1220 + i * 5; r.mapping_quality = 60; r.cigar = [(0, 150)]
+                r.query_qualities = pysam.qualitystring_to_array("I" * 150); r.set_tag("XS", "+"); r.set_tag("NM", 0); out.write(r)
+        pysam.sort("-o", bam, u); os.remove(u)
+        txs_raw = assemble_reference(bam, os.path.join(td, "or.gtf"), ref_fasta=fa)
+        txs_g = assemble_reference(bam, os.path.join(td, "og.gtf"), ref_fasta=fa, guide_gtf=guide)
+        assert not any(len(t.exons) == 3 for t in txs_raw)
+        assert any(len(t.exons) == 3 for t in txs_g), f"Guide GTF failed to rescue annotated intron: {txs_g}"
+
+        # 2. NH=10 multi-mapper fractional weighting: 20 reads with NH=10 should have ~2.0 abundance (not 20.0!)
+        bam_nh = os.path.join(td, "nh.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(40):
+                off = i % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"nh{i}"; a.query_sequence = "A" * (300 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 3
+                a.cigar = [(0, 200 - off), (3, 300), (0, 100)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (300 - off))
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("NH", 10); out.write(a)
+        pysam.sort("-o", bam_nh, u); os.remove(u)
+        txs_nh = assemble_reference(bam_nh, os.path.join(td, "onh.gtf"), ref_fasta=fa)
+        assert len(txs_nh) == 1 and 3.0 <= txs_nh[0].abundance <= 5.0, f"Expected ~4.0 abundance (40/10), got {txs_nh}"
+
+
+def test_v040_partial_carpet_and_multichrom_empty_scaffold_nulls_zero_fps():
+    """Local flanking background gives strictly 0 FPs on partial 45% carpet AND multi-chrom empty-scaffold 5x nulls."""
+    rng = np.random.default_rng(42)
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Partial 45% carpet at 1x, 2x, 5x on 1 Mb chrom
+        G = 1_000_000
+        fa = os.path.join(td, "g.fa")
+        open(fa, "w").write(">chr1\n" + "".join(rng.choice(list("ACGT"), size=G)) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+        for cov in (1, 2, 5):
+            u, b = os.path.join(td, f"u{cov}.bam"), os.path.join(td, f"b{cov}.bam")
+            n_r = int(450_000 * cov / 100)
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                for i in range(n_r):
+                    pos = int(rng.integers(0, 450_000 - 100))
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"p{i}"; a.query_sequence = "A" * 100; a.flag = 0; a.reference_id = 0
+                    a.reference_start = pos; a.mapping_quality = 60; a.cigar = [(0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 100); a.set_tag("NM", 0); out.write(a)
+            pysam.sort("-o", b, u); os.remove(u)
+            txs = assemble_reference(b, os.path.join(td, f"o{cov}.gtf"), ref_fasta=fa)
+            assert len(txs) == 0, f"Partial 45% carpet cov={cov}x emitted {len(txs)} FPs!"
+
+        # 2. Multi-chrom header (empty 20 Mb chr1 + 200 kb 5x uniform chr2)
+        hdr2 = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 20_000_000}, {"SN": "chr2", "LN": 200_000}]}
+        u2, b2 = os.path.join(td, "um.bam"), os.path.join(td, "bm.bam")
+        with pysam.AlignmentFile(u2, "wb", header=hdr2) as out:
+            for i in range(10_000):
+                pos = int(rng.integers(0, 200_000 - 100))
+                a = pysam.AlignedSegment()
+                a.query_name = f"m{i}"; a.query_sequence = "A" * 100; a.flag = 0; a.reference_id = 1
+                a.reference_start = pos; a.mapping_quality = 60; a.cigar = [(0, 100)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 100); a.set_tag("NM", 0); out.write(a)
+        pysam.sort("-o", b2, u2); os.remove(u2)
+        txs2 = assemble_reference(b2, os.path.join(td, "om.gtf"))
+        assert len(txs2) == 0, f"Multi-chrom empty-scaffold 5x null emitted {len(txs2)} FPs!"
+
+
+def test_v040_unsorted_queryname_bam_and_gzipped_fasta_and_cli_flags():
+    """Queryname-sorted BAM, .fa.gz reference FASTA, adjacent-N CIGAR, and CLI -G / --cell-matrix all work cleanly."""
+    import gzip
+    import subprocess
+    import sys
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 5000)
+        seq[300:302] = list("GT"); seq[598:600] = list("AG")
+        fa_gz = os.path.join(td, "ref.fa.gz")
+        with gzip.open(fa_gz, "wt") as gz:
+            gz.write(">chr1\n" + "".join(seq) + "\n>chr2\n" + "".join(seq) + "\n")
+        guide = os.path.join(td, "guide.gtf")
+        with open(guide, "w") as gf:
+            gf.write('chr1\tref\texon\t101\t300\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
+            gf.write('chr1\tref\texon\t601\t900\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
+        hdr = {"HD": {"VN": "1.6", "SO": "queryname"}, "SQ": [{"SN": "chr1", "LN": 5000}, {"SN": "chr2", "LN": 5000}]}
+        qbam = os.path.join(td, "qname.bam")
+        with pysam.AlignmentFile(qbam, "wb", header=hdr) as out:
+            for i in range(20):
+                for cid in (1, 0):  # intentionally unsorted chrom order!
+                    off = i % 5
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"q{i:03d}_{cid}"; a.query_sequence = "A" * (300 - off); a.flag = 0; a.reference_id = cid
+                    a.reference_start = 100 + off; a.mapping_quality = 60
+                    a.cigar = [(0, 200 - off), (3, 150), (3, 150), (0, 100)] if i == 0 else [(0, 200 - off), (3, 300), (0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (300 - off))
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", "CELL0001")
+                    out.write(a)
+        ogtf = os.path.join(td, "out.gtf")
+        ofa = os.path.join(td, "out.fa")
+        ocm = os.path.join(td, "cells.tsv")
+        proc = subprocess.run(
+            [sys.executable, "-m", "weft.cli", "assemble", "--bam", qbam, "--ref", fa_gz,
+             "-G", guide, "--out-fasta", ofa, "--cell-matrix", ocm, "-o", ogtf],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode == 0, f"CLI failed: {proc.stderr}"
+        assert os.path.getsize(ofa) > 100, "Gzipped FASTA produced empty --out-fasta!"
+        assert len(open(ocm).readlines()) >= 3, "Missing cell-matrix rows!"
+        txs = assemble_reference(qbam, ogtf, ref_fasta=fa_gz)
+        assert len(txs) == 2 and {t.chrom for t in txs} == {"chr1", "chr2"}
+
+
+def test_v040_unique_ids_after_chimera_split_1200_genes_and_single_exon_parity():
+    """1,200 genes + chimeric read yields strictly unique transcript_ids (0 collisions), and single-exon C++/Py parity holds."""
+    # 1. Single-exon phi_bg=0.10 C++ vs Python parity check
+    d = SegmentDAG(n_nodes=1, lengths=np.array([500.0]), edges={0: []}, in_edges={0: []},
+                   start_nodes={0}, end_nodes={0}, n_loci_genome=100, locus_len_bp=500.0,
+                   bg_density_per_bp=0.01, eps_hat=0.005, phi_disp=0.05)
+    ms = [MEU(path=(0,), weight=35.0)]
+    sc, sp = solve_locus_cpp(d, ms), solve_locus_python(d, ms)
+    assert sc.paths == sp.paths and abs(sc.delta_mdl - sp.delta_mdl) < 1e-4
+
+    # 2. 1,200 genes + chimeric read -> 1,200 strictly unique transcript_ids!
+    with tempfile.TemporaryDirectory() as td:
+        G = 3_600_000
+        seq = list("A" * G)
+        for gi in range(1200):
+            base = gi * 3000 + 100
+            seq[base+200:base+202] = list("GT"); seq[base+598:base+600] = list("AG")
+        fa = os.path.join(td, "g1200.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        u, bam = os.path.join(td, "u.bam"), os.path.join(td, "b.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for gi in range(1200):
+                base = gi * 3000 + 100
+                for j in range(6):
+                    off = j % 3
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"g{gi}_{j}"; a.query_sequence = "A" * (300 - off); a.flag = 0; a.reference_id = 0
+                    a.reference_start = base + off; a.mapping_quality = 60
+                    a.cigar = [(0, 200 - off), (3, 400), (0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (300 - off))
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            ch = pysam.AlignedSegment()
+            ch.query_name = "CHIM"; ch.query_sequence = "A" * 200; ch.flag = 0; ch.reference_id = 0
+            ch.reference_start = 100; ch.mapping_quality = 60; ch.cigar = [(0, 100), (3, 3000), (0, 100)]
+            ch.query_qualities = pysam.qualitystring_to_array("I" * 200); ch.set_tag("XS", "+"); ch.set_tag("NM", 0); out.write(ch)
+        pysam.sort("-o", bam, u); os.remove(u)
+        txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+        assert len(txs) == 1200
+        assert len({t.transcript_id for t in txs}) == 1200

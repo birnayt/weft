@@ -1,4 +1,4 @@
-"""Reproducible benchmark suite for WEFT v0.1.0 against StringTie 3.0.3, IsoQuant 4.2.0, RNA-Bloom 2.0.1, and Trinity 2.16.5."""
+"""Reproducible benchmark suite for WEFT v0.4.0 against StringTie 3.0.3, IsoQuant 4.2.0, RNA-Bloom 2.0.1, and Trinity 2.16.5."""
 from __future__ import annotations
 import json
 import os
@@ -202,7 +202,7 @@ def main():
         "IsoQuant_4.2.0": rs_prev["IsoQuant_4.2.0"],
     }
 
-    # 4. Human GRCh38 chr22 (35 real complex human genes, 158 isoforms)
+    # 4. Human GRCh38 chr22 (35 human GRCh38 chr22 genes (simulated reads), 158 isoforms)
     print("=== [3/6] Human GRCh38 chr22 (158 isoforms, ALL incumbents fixed!) ===", flush=True)
     HW = f"{WORK_DIR}/bench_human_chr22"
     HFA = f"{DATA_DIR}/human_chr22/chr22.fa"
@@ -328,7 +328,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "all_benchmarks.json"), "w") as f:
         json.dump(out, f, indent=2)
-    print("\n================ ALL v0.1.0 BENCHMARKS COMPLETE & VERIFIED ================", flush=True)
+    print("\n================ ALL v0.4.0 BENCHMARKS COMPLETE & VERIFIED ================", flush=True)
     print("ARABIDOPSIS HOLDOUT:", json.dumps(out["real_arabidopsis_DRR016125"], indent=2))
     print("SIRV DE NOVO:", json.dumps(out["lexogen_sirv_69"]["denovo_short_pe"], indent=2))
     print("CHR22 DE NOVO:", json.dumps(out["human_grch38_chr22"]["denovo_short_pe"], indent=2))

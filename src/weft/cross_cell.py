@@ -24,7 +24,7 @@ def refine_unphased_bridges_cross_cell(
       never forcing a 1-to-1 bijection).
     - Calibrates significance via an exact cell-permutation null on the centered cross-covariance
       Frobenius norm with Bonferroni correction across all tested bridges (`alpha / n_bridges`)
-      AND verifies that the linear transition model explains >= 75% of downstream variance (R^2 >= 0.80)
+      AND verifies that the linear transition model explains >= 80% of downstream variance (R^2 >= 0.80)
       while rejecting mere global expression co-scaling (because inputs are strictly per-cell
       within-locus usage fractions!).
     """
@@ -40,7 +40,7 @@ def refine_unphased_bridges_cross_cell(
     n_bridges = len(sol.unphased_bridges)
     alpha_bonf = alpha / max(n_bridges, 1)
     n_perm = max(400, int(math.ceil(4.0 / max(alpha_bonf, 1e-4))))
-    n_perm = min(n_perm, 2000)
+    n_perm = min(n_perm, 50000)
 
     new_paths = list(sol.paths)
     new_abund = list(sol.abundances)

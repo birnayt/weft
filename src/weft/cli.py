@@ -28,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--out-fasta", help="Optional transcript FASTA output in reference-guided mode (requires --ref)")
     a.add_argument("--stranded", choices=["auto", "unstranded", "forward", "reverse"], default="auto")
     a.add_argument("--umi", action="store_true", help="Enable native UMI consensus-union deduplication (UB/RX tags)")
+    a.add_argument("-G", "--guide-gtf", default=None, help="Optional reference annotation GTF for splice-junction priors")
+    a.add_argument("--cell-matrix", default=None, help="Optional sparse TSV output path for per-cell isoform counts")
     a.add_argument("-t", "--threads", type=int, default=0, help="Worker threads (0 = auto)")
     a.add_argument("--annotate-db", help="Optional protein FASTA database for zero-reference PARALLAX annotation")
     a.add_argument("--annotate-out", help="Output TSV path for PARALLAX annotations")
@@ -57,15 +59,21 @@ def main(argv=None) -> int:
                 if not os.path.exists(bp):
                     print(f"[WEFT] Error: BAM/CRAM file not found: {bp}", file=sys.stderr)
                     return 2
-            txs = assemble_reference(
+            try:
+                txs = assemble_reference(
                 bam_paths=args.bam,
                 out_gtf=args.output,
                 ref_fasta=args.ref,
                 out_fasta=args.out_fasta,
                 use_umi=args.umi,
                 stranded=args.stranded,
+                guide_gtf=args.guide_gtf,
+                out_cell_matrix=args.cell_matrix,
                 threads=args.threads,
             )
+            except (OSError, ValueError, FileNotFoundError) as exc:
+                print(f"[WEFT] Error: {exc}", file=sys.stderr)
+                return 2
             dt = time.perf_counter() - t0
             print(f"[WEFT] Ref-guided assembly complete: {len(txs)} transcripts -> {args.output} ({dt:.2f}s)")
             fa_for_ann = args.out_fasta

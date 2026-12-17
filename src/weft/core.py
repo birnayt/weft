@@ -260,7 +260,8 @@ def _load_c_lib():
                     ctypes.c_int, ctypes.POINTER(ctypes.c_char_p),
                     ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                     ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                    ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_int),
                 ]
                 lib.weft_ref_assemble_c.restype = ctypes.c_int
                 _C_LIB = lib
@@ -572,7 +573,7 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
         if dag.k_overlap > 0:
             llr = W_total * math.log(W_total / mu_bg) - (W_total - mu_bg)
         else:
-            r_bg = 1.0 / max(dag.phi_disp, 0.25)
+            r_bg = 1.0 / max(dag.phi_disp, 0.10)
             llr = W_total * math.log(W_total / mu_bg) - (W_total + r_bg) * math.log((W_total + r_bg) / (mu_bg + r_bg))
         d_mdl = llr - (0.5 * math.log(W_total + 1.0) + math.log(max(dag.locus_len_bp, 100.0)))
         if d_mdl > lg1:

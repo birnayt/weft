@@ -1,6 +1,12 @@
 #pragma once
-// Native C++20/OpenMP BGZF/BAM Reference-Guided Splice-Graph Constructor & Parallel Locus Assembler
-// Zero external dependencies beyond zlib (-lz, already linked).
+// WEFT v0.4.0: Streaming Native C++20/OpenMP Direct BGZF/BAM Reference-Guided Assembler
+// - O(1)-RAM Pass-1 global library calibration (strandedness, library-wide splice-motif spectrum,
+//   per-chromosome 1-kb unspliced coverage bins for local flanking background, read-length model)
+// - On-demand .fai indexed FASTA reader (one chromosome at a time, zero full-genome RAM)
+// - Streaming coordinate-ordered bundle-by-bundle Pass-2 assembly using exact paired-end pnext tracking
+// - Post-validation connected-component re-partitioning (immune to chimeric read locus fusion)
+// - Native NH multi-mapper fractional weighting, CG long-CIGAR (>65,535 ops), -G annotation guidance,
+//   native C++ CB/UB UMI collapse, cross-cell NNLS phasing, and sparse cell-by-isoform matrix output.
 
 #include <zlib.h>
 #include <cstdint>
@@ -12,6 +18,7 @@
 #include <iomanip>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,12 +38,17 @@ struct BamReadRec {
     int32_t ref_id = -1;
     int32_t start = 0;
     int32_t end = 0;
+    int32_t next_ref_id = -1;
+    int32_t next_pos = -1;
     uint16_t flag = 0;
-    char strand = 0; // '+', '-', or 0 (unknown)
+    uint16_t nh = 1;
+    uint8_t mapq = 60;
+    char strand = 0;  // '+', '-', or 0 (unknown)
     float err_rate = 0.005f;
-    std::string qname;
-    std::string umi;
-    std::string cb;
+    uint64_t qname_hash = 0;
+    uint32_t cell_id = 0;     // 0 = untagged; >0 = interned CB id
+    uint64_t umi_bits = 0;    // 2-bit packed UMI (up to 32 bp)
+    uint8_t umi_len = 0;      // 0 = no UB tag
     std::vector<std::pair<int32_t, int32_t>> exons;
     std::vector<std::pair<int32_t, int32_t>> introns;
 };
@@ -46,12 +58,14 @@ struct RefAssembledTx {
     std::string gene_id;
     std::string chrom;
     char strand = '.';
-    std::vector<std::pair<int32_t, int32_t>> exons; // 1-based inclusive [a, b]
+    std::vector<std::pair<int32_t, int32_t>> exons;  // 1-based inclusive [a, b]
     double abundance = 0.0;
     double tpm = 0.0;
     double delta_mdl = 0.0;
     bool phasing_certified = true;
     int n_unphased = 0;
+    bool cross_cell_phased = false;
+    std::unordered_map<uint32_t, double> cell_counts;
 };
 
 static inline char rc_base_c(char c) {
@@ -59,713 +73,687 @@ static inline char rc_base_c(char c) {
         case 'A': case 'a': return 'T';
         case 'C': case 'c': return 'G';
         case 'G': case 'g': return 'C';
-        case 'T': case 't': return 'A';
+        case 'T': case 't': case 'U': case 'u': return 'A';
         default: return 'N';
     }
 }
 
-static inline std::string revcomp_ref(const std::string& s) {
-    std::string r(s.size(), 'N');
-    for (size_t i = 0; i < s.size(); ++i) r[s.size() - 1 - i] = rc_base_c(s[i]);
-    return r;
+static inline char up_base_c(char c) {
+    if (c == 'u' || c == 'U') return 'T';
+    if (c >= 'a' && c <= 'z') return static_cast<char>(c - 'a' + 'A');
+    return c;
+}
+
+static inline uint64_t hash_str64(const char* s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint8_t>(s[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static inline bool encode_umi_2bit(const char* s, size_t len, uint64_t& bits, uint8_t& out_len) {
+    if (len == 0) { bits = 0; out_len = 0; return false; }
+    size_t use_len = std::min<size_t>(len, 32);
+    uint64_t b = 0;
+    for (size_t i = 0; i < use_len; ++i) {
+        int v = base_to_2bit(s[i]);
+        if (v < 0) v = 0;
+        b = (b << 2) | static_cast<uint64_t>(v);
+    }
+    bits = b;
+    out_len = static_cast<uint8_t>(use_len);
+    return true;
+}
+
+// On-demand .fai indexed FASTA reader (fetches one chromosome at a time, zero full-genome RAM)
+class FaiFastaReader {
+public:
+    struct Entry {
+        int64_t length = 0;
+        int64_t offset = 0;
+        int64_t line_blen = 0;
+        int64_t line_len = 0;
+    };
+    std::string fasta_path;
+    std::unordered_map<std::string, Entry> index;
+    bool loaded = false;
+
+    bool open(const std::string& path) {
+        fasta_path = path;
+        index.clear();
+        loaded = false;
+        if (path.empty()) return true;
+        std::string fai_path = path + ".fai";
+        std::ifstream f_fai(fai_path);
+        if (f_fai) {
+            std::string line;
+            while (std::getline(f_fai, line)) {
+                if (line.empty()) continue;
+                std::istringstream iss(line);
+                std::string name;
+                Entry e;
+                if (iss >> name >> e.length >> e.offset >> e.line_blen >> e.line_len) {
+                    index[name] = e;
+                }
+            }
+            if (!index.empty()) { loaded = true; return true; }
+        }
+        std::ifstream f_fa(path, std::ios::binary);
+        if (!f_fa) return false;
+        std::string line, cur_name;
+        Entry cur{};
+        bool have_cur = false;
+        while (true) {
+            std::streampos pos_before = f_fa.tellg();
+            if (!std::getline(f_fa, line)) break;
+            std::streampos pos_after = f_fa.tellg();
+            int64_t raw_len = (pos_after >= 0) ? static_cast<int64_t>(pos_after - pos_before) : static_cast<int64_t>(line.size() + 1);
+            size_t clean_len = line.size();
+            while (clean_len > 0 && (line[clean_len - 1] == '\r' || line[clean_len - 1] == '\n')) --clean_len;
+            if (clean_len > 0 && line[0] == '>') {
+                if (have_cur) index[cur_name] = cur;
+                size_t sp = 1;
+                while (sp < clean_len && line[sp] != ' ' && line[sp] != '\t') ++sp;
+                cur_name = line.substr(1, sp - 1);
+                cur = Entry{};
+                cur.offset = static_cast<int64_t>(pos_after);
+                have_cur = true;
+            } else if (have_cur && clean_len > 0) {
+                if (cur.line_blen == 0) {
+                    cur.line_blen = static_cast<int64_t>(clean_len);
+                    cur.line_len = raw_len;
+                }
+                cur.length += static_cast<int64_t>(clean_len);
+            }
+        }
+        if (have_cur) index[cur_name] = cur;
+        loaded = !index.empty();
+        return loaded;
+    }
+
+    bool fetch_chrom(const std::string& chrom, std::string& out) const {
+        out.clear();
+        if (!loaded) return false;
+        auto it = index.find(chrom);
+        if (it == index.end()) return false;
+        const Entry& e = it->second;
+        if (e.length <= 0) return true;
+        std::ifstream f(fasta_path, std::ios::binary);
+        if (!f) return false;
+        f.seekg(e.offset);
+        out.reserve(static_cast<size_t>(e.length));
+        std::string line;
+        while (static_cast<int64_t>(out.size()) < e.length && std::getline(f, line)) {
+            if (!line.empty() && line[0] == '>') break;
+            for (char c : line) {
+                if (c != '\r' && c != '\n') out.push_back(up_base_c(c));
+            }
+        }
+        if (static_cast<int64_t>(out.size()) > e.length) out.resize(static_cast<size_t>(e.length));
+        return true;
+    }
+};
+
+static inline bool get_dinuc_motif_code(
+    const std::string* chrom_seq, int32_t s, int32_t e, char strand, std::string& out_m
+) {
+    if (!chrom_seq || s < 0 || e <= s + 4 || static_cast<size_t>(e) > chrom_seq->size()) return false;
+    char d0 = (*chrom_seq)[s], d1 = (*chrom_seq)[s + 1];
+    char a0 = (*chrom_seq)[e - 2], a1 = (*chrom_seq)[e - 1];
+    out_m.resize(4);
+    if (strand == '-') {
+        out_m[0] = rc_base_c(a1); out_m[1] = rc_base_c(a0);
+        out_m[2] = rc_base_c(d1); out_m[3] = rc_base_c(d0);
+    } else {
+        out_m[0] = d0; out_m[1] = d1; out_m[2] = a0; out_m[3] = a1;
+    }
+    return true;
 }
 
 static inline bool gz_read_exact(gzFile fp, void* dst, size_t n) {
     uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t left = n;
-    while (left > 0) {
-        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(left, 1u << 28));
-        int got = gzread(fp, p, chunk);
-        if (got <= 0) return false;
-        p += got;
-        left -= static_cast<size_t>(got);
+    size_t got = 0;
+    while (got < n) {
+        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(n - got, 1u << 28));
+        int r = gzread(fp, p + got, chunk);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
     }
     return true;
 }
 
-static inline int32_t read_le32(const uint8_t* p) {
-    int32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-static inline uint32_t read_leu32(const uint8_t* p) {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-static inline uint16_t read_leu16(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, 2);
-    return v;
-}
+// Streaming BGZF/BAM record reader (1 alignment at a time; supports CG long-CIGAR, MAPQ, NH, XS/ts, CB/UB, pnext)
+class StreamingBamReader {
+public:
+    gzFile fp = nullptr;
+    std::vector<std::string> ref_names;
+    std::vector<int32_t> ref_lens;
+    std::vector<uint8_t> rec_buf;
+    bool eof_reached = false;
+    int err_code = 0;
 
-static bool load_fasta_map(const std::string& path, std::unordered_map<std::string, std::string>& seqs) {
-    if (path.empty()) return true;
-    gzFile fp = gzopen(path.c_str(), "rb");
-    if (!fp) return false;
-    gzbuffer(fp, 1 << 20);
-    std::vector<char> buf(1 << 20);
-    std::string cur_name, cur_seq;
-    while (gzgets(fp, buf.data(), static_cast<int>(buf.size()))) {
-        size_t len = std::strlen(buf.data());
-        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
-        if (len == 0) continue;
-        if (buf[0] == '>') {
-            if (!cur_name.empty()) seqs[cur_name] = std::move(cur_seq);
-            cur_seq.clear();
-            size_t sp = 1;
-            while (sp < len && buf[sp] != ' ' && buf[sp] != '\t') ++sp;
-            cur_name.assign(buf.data() + 1, sp - 1);
-        } else {
-            size_t old_sz = cur_seq.size();
-            cur_seq.resize(old_sz + len);
-            for (size_t i = 0; i < len; ++i) {
-                char c = buf[i];
-                cur_seq[old_sz + i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
-            }
-        }
-    }
-    if (!cur_name.empty()) seqs[cur_name] = std::move(cur_seq);
-    gzclose(fp);
-    return true;
-}
-
-static inline int get_dinuc_motif_code(
-    const std::string* chrom_seq, int32_t s, int32_t e, char strand, std::string& out_m
-) {
-    if (!chrom_seq || s < 0 || e <= s + 4 || static_cast<size_t>(e) > chrom_seq->size()) return 0;
-    char d0 = (*chrom_seq)[s], d1 = (*chrom_seq)[s + 1];
-    char a0 = (*chrom_seq)[e - 2], a1 = (*chrom_seq)[e - 1];
-    out_m.resize(4);
-    if (strand != '-') {
-        out_m[0] = d0; out_m[1] = d1; out_m[2] = a0; out_m[3] = a1;
-    } else {
-        out_m[0] = rc_base_c(a1); out_m[1] = rc_base_c(a0);
-        out_m[2] = rc_base_c(d1); out_m[3] = rc_base_c(d0);
-    }
-    return 1;
-}
-
-// Parse one coordinate-sorted BAM file directly via zlib BGZF stream!
-// Returns 0 on success, -2 if cannot open, -4 if not a binary BAM file (caller falls back to pysam).
-static int read_bam_bgzf(
-    const std::string& path,
-    std::vector<std::string>& ref_names,
-    std::vector<int32_t>& ref_lens,
-    std::unordered_map<std::string, int32_t>& ref_name_to_id,
-    const std::unordered_map<std::string, std::string>& fasta_seqs,
-    std::vector<BamReadRec>& out_reads,
-    const std::string& umi_tag = "UB",
-    const std::string& cb_tag = "CB"
-) {
-    {
-        std::ifstream raw_f(path, std::ios::binary | std::ios::ate);
-        if (!raw_f) return -2;
-        std::streamoff fsz = raw_f.tellg();
-        if (fsz < 2) return -4;
-        uint8_t hdr2[2] = {0, 0};
-        raw_f.seekg(0);
-        raw_f.read(reinterpret_cast<char*>(hdr2), 2);
-        if (hdr2[0] != 0x1fu || hdr2[1] != 0x8bu) return -4;
-        if (fsz >= 16) {
-            uint8_t bgzf_hdr[16] = {0};
+    bool open(const std::string& path, int& out_rc) {
+        close();
+        out_rc = 0;
+        err_code = 0;
+        eof_reached = false;
+        {
+            std::ifstream raw_f(path, std::ios::binary | std::ios::ate);
+            if (!raw_f) { out_rc = -2; return false; }
+            std::streamoff fsz = raw_f.tellg();
+            if (fsz < 2) { out_rc = -4; return false; }
+            uint8_t hdr2[2] = {0, 0};
             raw_f.seekg(0);
-            raw_f.read(reinterpret_cast<char*>(bgzf_hdr), 16);
-            bool is_bgzf = ((bgzf_hdr[3] & 0x04u) != 0 && bgzf_hdr[12] == 66 && bgzf_hdr[13] == 67);
-            if (is_bgzf) {
-                static const uint8_t kBgzfEof[28] = {
-                    0x1f,0x8b,0x08,0x04,0x00,0x00,0x00,0x00,0x00,0xff,0x06,0x00,0x42,0x43,
-                    0x02,0x00,0x1b,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
-                };
-                if (fsz < 28) return -6;
-                uint8_t tail28[28] = {0};
-                raw_f.seekg(fsz - 28);
-                raw_f.read(reinterpret_cast<char*>(tail28), 28);
-                if (std::memcmp(tail28, kBgzfEof, 28) != 0) return -6;
-            }
-        }
-    }
-
-    gzFile fp = gzopen(path.c_str(), "rb");
-    if (!fp) return -2;
-    gzbuffer(fp, 1 << 20);
-
-    char magic[4];
-    if (!gz_read_exact(fp, magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) {
-        gzclose(fp);
-        return -4;
-    }
-    constexpr uint32_t kMaxText = 64u << 20;
-    constexpr int32_t kMaxRefs = 2000000;
-    constexpr uint32_t kMaxName = 4096u;
-    constexpr uint32_t kMaxBlock = 64u << 20;
-
-    uint32_t l_text = 0;
-    if (!gz_read_exact(fp, &l_text, 4) || l_text > kMaxText) { gzclose(fp); return -6; }
-    if (l_text > 0) {
-        std::vector<char> skip(static_cast<size_t>(l_text));
-        if (!gz_read_exact(fp, skip.data(), l_text)) { gzclose(fp); return -6; }
-    }
-    int32_t n_ref = 0;
-    if (!gz_read_exact(fp, &n_ref, 4) || n_ref < 0 || n_ref > kMaxRefs) { gzclose(fp); return -6; }
-
-    std::vector<int32_t> local_to_global(static_cast<size_t>(n_ref), -1);
-    std::vector<const std::string*> local_fasta(static_cast<size_t>(n_ref), nullptr);
-    for (int32_t i = 0; i < n_ref; ++i) {
-        uint32_t l_name = 0;
-        if (!gz_read_exact(fp, &l_name, 4) || l_name == 0 || l_name > kMaxName) { gzclose(fp); return -6; }
-        std::string rname(static_cast<size_t>(l_name), '\0');
-        if (!gz_read_exact(fp, rname.data(), l_name)) { gzclose(fp); return -6; }
-        while (!rname.empty() && rname.back() == '\0') rname.pop_back();
-        int32_t l_ref = 0;
-        if (!gz_read_exact(fp, &l_ref, 4)) { gzclose(fp); return -4; }
-
-        auto it = ref_name_to_id.find(rname);
-        int32_t gid = -1;
-        if (it == ref_name_to_id.end()) {
-            gid = static_cast<int32_t>(ref_names.size());
-            ref_names.push_back(rname);
-            ref_lens.push_back(l_ref);
-            ref_name_to_id[rname] = gid;
-        } else {
-            gid = it->second;
-            if (l_ref > ref_lens[gid]) ref_lens[gid] = l_ref;
-        }
-        local_to_global[i] = gid;
-        auto fit = fasta_seqs.find(rname);
-        if (fit != fasta_seqs.end()) local_fasta[i] = &fit->second;
-    }
-
-    std::vector<uint8_t> rec_buf(65536);
-    while (true) {
-        uint8_t bsz_bytes[4];
-        int got_b = gzread(fp, bsz_bytes, 4);
-        if (got_b == 0) {
-            int gz_err = 0;
-            gzerror(fp, &gz_err);
-            if (gz_err != Z_OK && gz_err != Z_STREAM_END) { gzclose(fp); return -6; }
-            break;
-        }
-        if (got_b < 4) { gzclose(fp); return -6; }
-        uint32_t block_size = read_leu32(bsz_bytes);
-        if (block_size < 32u || block_size > kMaxBlock) { gzclose(fp); return -6; }
-        size_t need = static_cast<size_t>(block_size);
-        if (rec_buf.size() < need) rec_buf.resize(need + 4096u);
-        if (!gz_read_exact(fp, rec_buf.data(), need)) { gzclose(fp); return -6; }
-
-        const uint8_t* p = rec_buf.data();
-        int32_t ref_id = read_le32(p);
-        int32_t pos = read_le32(p + 4);
-        uint32_t bin_mq_nl = read_leu32(p + 8);
-        uint32_t l_read_name = bin_mq_nl & 0xFFu;
-        uint32_t flag_nc = read_leu32(p + 12);
-        uint16_t flag = static_cast<uint16_t>(flag_nc >> 16);
-        uint32_t n_cigar_op = flag_nc & 0xFFFFu;
-        int32_t l_seq = read_le32(p + 16);
-
-        // Skip unmapped, secondary, QC-fail, supplementary
-        if ((flag & 0x0B04u) != 0 || ref_id < 0 || ref_id >= n_ref || pos < 0 || n_cigar_op == 0) continue;
-
-        size_t off = 32;
-        if (off + l_read_name + 4u * n_cigar_op > block_size) continue;
-        const char* qn_ptr = reinterpret_cast<const char*>(p + off);
-        size_t qn_len = (l_read_name > 0 && qn_ptr[l_read_name - 1] == '\0') ? (l_read_name - 1) : l_read_name;
-        off += l_read_name;
-
-        // Parse CIGAR -> exons & introns (strictly CIGAR N >= 20 bp; D is deletion, never intron!)
-        BamReadRec rec;
-        rec.ref_id = local_to_global[ref_id];
-        rec.flag = flag;
-        rec.qname.assign(qn_ptr, qn_len);
-
-        int32_t cur_pos = pos;
-        int32_t cur_s = pos, cur_e = pos;
-        int32_t aln_bp = 0, indel_bp = 0;
-        for (uint32_t ci = 0; ci < n_cigar_op; ++ci) {
-            uint32_t cop = read_leu32(p + off + 4u * ci);
-            uint32_t op = cop & 0xFu;
-            int32_t len = static_cast<int32_t>(cop >> 4);
-            if (op == 0 || op == 7 || op == 8) { // M, =, X
-                if (cur_e == cur_s) cur_s = cur_pos;
-                cur_pos += len;
-                cur_e = cur_pos;
-                aln_bp += len;
-            } else if (op == 2) { // D (deletion)
-                if (cur_e == cur_s) cur_s = cur_pos;
-                cur_pos += len;
-                cur_e = cur_pos;
-                indel_bp += len;
-            } else if (op == 1) { // I (insertion)
-                indel_bp += len;
-            } else if (op == 3) { // N (splice intron)
-                if (len >= 20) {
-                    if (cur_e > cur_s) rec.exons.push_back({cur_s, cur_e});
-                    rec.introns.push_back({cur_pos, cur_pos + len});
-                    cur_pos += len;
-                    cur_s = cur_pos;
-                    cur_e = cur_pos;
-                } else {
-                    cur_pos += len;
-                    cur_e = cur_pos;
+            raw_f.read(reinterpret_cast<char*>(hdr2), 2);
+            if (hdr2[0] != 0x1fu || hdr2[1] != 0x8bu) { out_rc = -4; return false; }
+            if (fsz >= 16) {
+                uint8_t bgzf_hdr[16] = {0};
+                raw_f.seekg(0);
+                raw_f.read(reinterpret_cast<char*>(bgzf_hdr), 16);
+                bool is_bgzf = ((bgzf_hdr[3] & 0x04u) != 0 && bgzf_hdr[12] == 66 && bgzf_hdr[13] == 67);
+                if (is_bgzf) {
+                    static const uint8_t kBgzfEof[28] = {
+                        0x1f,0x8b,0x08,0x04,0x00,0x00,0x00,0x00,0x00,0xff,0x06,0x00,0x42,0x43,
+                        0x02,0x00,0x1b,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+                    };
+                    if (fsz < 28) { out_rc = -6; return false; }
+                    uint8_t tail28[28] = {0};
+                    raw_f.seekg(fsz - 28);
+                    raw_f.read(reinterpret_cast<char*>(tail28), 28);
+                    if (std::memcmp(tail28, kBgzfEof, 28) != 0) { out_rc = -6; return false; }
                 }
             }
         }
-        if (cur_e > cur_s) rec.exons.push_back({cur_s, cur_e});
-        if (rec.exons.empty()) continue;
-        rec.start = rec.exons.front().first;
-        rec.end = rec.exons.back().second;
-        int32_t g_rlen = ref_lens[rec.ref_id];
-        if (rec.start < 0 || (g_rlen > 0 && rec.end > g_rlen)) continue;
+        fp = gzopen(path.c_str(), "rb");
+        if (!fp) { out_rc = -2; return false; }
+        gzbuffer(fp, 1 << 20);
 
-        // Skip seq & qual to parse aux tags (XS, ts, NM)
-        off += 4u * n_cigar_op;
-        size_t seq_bytes = static_cast<size_t>((l_seq + 1) / 2);
-        size_t qual_bytes = static_cast<size_t>(l_seq);
-        off += seq_bytes + qual_bytes;
+        char magic[4];
+        if (!gz_read_exact(fp, magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) {
+            close(); out_rc = -4; return false;
+        }
+        constexpr uint32_t kMaxText = 512u << 20;
+        constexpr int32_t kMaxRefs = 2000000;
+        constexpr uint32_t kMaxName = 4096u;
 
-        char xs_tag = 0, ts_tag = 0;
-        int32_t nm_val = -1;
-        while (off + 3 <= block_size) {
-            char t0 = static_cast<char>(p[off]);
-            char t1 = static_cast<char>(p[off + 1]);
-            char vt = static_cast<char>(p[off + 2]);
-            off += 3;
-            auto is_xs = (t0 == 'X' && t1 == 'S');
-            auto is_ts = (t0 == 't' && t1 == 's');
-            auto is_nm = (t0 == 'N' && t1 == 'M');
-            bool is_ub = (umi_tag.size() == 2 && t0 == umi_tag[0] && t1 == umi_tag[1]);
-            bool is_cb = (cb_tag.size() == 2 && t0 == cb_tag[0] && t1 == cb_tag[1]);
-            if (vt == 'A') {
-                if (off + 1 > block_size) break;
-                char val = static_cast<char>(p[off]);
-                if (is_xs) xs_tag = val;
-                else if (is_ts) ts_tag = val;
-                off += 1;
-            } else if (vt == 'c') {
-                if (off + 1 > block_size) break;
-                if (is_nm) nm_val = static_cast<int8_t>(p[off]);
-                off += 1;
-            } else if (vt == 'C') {
-                if (off + 1 > block_size) break;
-                if (is_nm) nm_val = static_cast<uint8_t>(p[off]);
-                off += 1;
-            } else if (vt == 's') {
-                if (off + 2 > block_size) break;
-                int16_t v; std::memcpy(&v, p + off, 2);
-                if (is_nm) nm_val = v;
-                off += 2;
-            } else if (vt == 'S') {
-                if (off + 2 > block_size) break;
-                uint16_t v = read_leu16(p + off);
-                if (is_nm) nm_val = v;
-                off += 2;
-            } else if (vt == 'i') {
-                if (off + 4 > block_size) break;
-                if (is_nm) nm_val = read_le32(p + off);
-                off += 4;
-            } else if (vt == 'I') {
-                if (off + 4 > block_size) break;
-                if (is_nm) nm_val = static_cast<int32_t>(read_leu32(p + off));
-                off += 4;
-            } else if (vt == 'f') {
-                off += 4;
-            } else if (vt == 'd') {
-                off += 8;
-            } else if (vt == 'Z' || vt == 'H') {
-                size_t z_start = off;
-                while (off < block_size && p[off] != 0) ++off;
-                if (vt == 'Z') {
-                    size_t zlen = off - z_start;
-                    if (zlen == 1) {
-                        char zv = static_cast<char>(p[z_start]);
-                        if (zv == '+' || zv == '-') {
-                            if (is_xs) xs_tag = zv;
-                            else if (is_ts) ts_tag = zv;
+        uint32_t l_text = 0;
+        if (!gz_read_exact(fp, &l_text, 4) || l_text > kMaxText) { close(); out_rc = -6; return false; }
+        if (l_text > 0) {
+            std::vector<char> skip(std::min<size_t>(l_text, 1u << 20));
+            size_t rem = l_text;
+            while (rem > 0) {
+                size_t ch = std::min(rem, skip.size());
+                if (!gz_read_exact(fp, skip.data(), ch)) { close(); out_rc = -6; return false; }
+                rem -= ch;
+            }
+        }
+        int32_t n_ref = 0;
+        if (!gz_read_exact(fp, &n_ref, 4) || n_ref < 0 || n_ref > kMaxRefs) { close(); out_rc = -6; return false; }
+        ref_names.resize(static_cast<size_t>(n_ref));
+        ref_lens.resize(static_cast<size_t>(n_ref));
+        for (int32_t i = 0; i < n_ref; ++i) {
+            uint32_t l_name = 0;
+            if (!gz_read_exact(fp, &l_name, 4) || l_name == 0 || l_name > kMaxName) { close(); out_rc = -6; return false; }
+            std::string rname(static_cast<size_t>(l_name), '\0');
+            if (!gz_read_exact(fp, rname.data(), l_name)) { close(); out_rc = -6; return false; }
+            while (!rname.empty() && rname.back() == '\0') rname.pop_back();
+            int32_t l_ref = 0;
+            if (!gz_read_exact(fp, &l_ref, 4)) { close(); out_rc = -4; return false; }
+            ref_names[i] = std::move(rname);
+            ref_lens[i] = l_ref;
+        }
+        rec_buf.resize(65536);
+        return true;
+    }
+
+    void close() { if (fp) { gzclose(fp); fp = nullptr; } }
+    ~StreamingBamReader() { close(); }
+
+    bool next_read(
+        BamReadRec& rec,
+        const std::vector<int32_t>& local_to_global,
+        const std::string& umi_tag,
+        const std::string& cb_tag,
+        std::unordered_map<std::string, uint32_t>* cb_intern,
+        std::vector<std::string>* cb_names
+    ) {
+        constexpr uint32_t kMaxBlock = 64u << 20;
+        while (!eof_reached && fp) {
+            uint32_t block_size = 0;
+            int nb = gzread(fp, &block_size, 4);
+            if (nb == 0) { eof_reached = true; return false; }
+            if (nb != 4) { err_code = -6; eof_reached = true; return false; }
+            if (block_size < 32 || block_size > kMaxBlock) { err_code = -6; eof_reached = true; return false; }
+            size_t need = static_cast<size_t>(block_size) + 4096u;
+            if (need > rec_buf.size()) rec_buf.resize(need);
+            if (!gz_read_exact(fp, rec_buf.data(), static_cast<size_t>(block_size))) {
+                err_code = -6; eof_reached = true; return false;
+            }
+            const uint8_t* p = rec_buf.data();
+            int32_t l_ref_id = 0, pos = 0, l_seq = 0, l_next_ref = -1, l_next_pos = -1;
+            uint32_t bin_mq_nl = 0, flag_nc = 0;
+            std::memcpy(&l_ref_id, p + 0, 4);
+            std::memcpy(&pos, p + 4, 4);
+            std::memcpy(&bin_mq_nl, p + 8, 4);
+            std::memcpy(&flag_nc, p + 12, 4);
+            std::memcpy(&l_seq, p + 16, 4);
+            std::memcpy(&l_next_ref, p + 20, 4);
+            std::memcpy(&l_next_pos, p + 24, 4);
+
+            uint16_t flag = static_cast<uint16_t>(flag_nc >> 16);
+            uint16_t n_cigar_op = static_cast<uint16_t>(flag_nc & 0xFFFFu);
+            uint8_t l_read_name = static_cast<uint8_t>(bin_mq_nl & 0xFFu);
+            uint8_t mapq = static_cast<uint8_t>((bin_mq_nl >> 8) & 0xFFu);
+
+            if ((flag & 0x0B04u) != 0 || l_ref_id < 0 || pos < 0 ||
+                static_cast<size_t>(l_ref_id) >= local_to_global.size()) continue;
+            if (ref_lens[l_ref_id] > 0 && pos >= ref_lens[l_ref_id]) continue;
+
+            size_t off = 32;
+            if (off + l_read_name > block_size) continue;
+            size_t qlen = l_read_name;
+            while (qlen > 0 && p[off + qlen - 1] == 0) --qlen;
+            uint64_t qh = (qlen > 0) ? hash_str64(reinterpret_cast<const char*>(p + off), qlen) : 0ULL;
+            off += l_read_name;
+
+            size_t cigar_off = off;
+            if (off + static_cast<size_t>(n_cigar_op) * 4 > block_size) continue;
+            off += static_cast<size_t>(n_cigar_op) * 4;
+
+            size_t seq_bytes = static_cast<size_t>((l_seq + 1) / 2);
+            size_t qual_bytes = static_cast<size_t>(l_seq);
+            if (off + seq_bytes + qual_bytes > block_size) continue;
+            off += seq_bytes + qual_bytes;
+
+            char xs_tag = 0, ts_tag = 0;
+            int32_t nm_val = -1;
+            uint16_t nh_val = 1;
+            uint64_t umi_b = 0;
+            uint8_t umi_l = 0;
+            uint32_t cid = 0;
+            const uint8_t* cg_ptr = nullptr;
+            uint32_t cg_cnt = 0;
+
+            while (off + 3 <= block_size) {
+                char t0 = static_cast<char>(p[off]);
+                char t1 = static_cast<char>(p[off + 1]);
+                char vt = static_cast<char>(p[off + 2]);
+                off += 3;
+                bool is_xs = (t0 == 'X' && t1 == 'S');
+                bool is_ts = (t0 == 't' && t1 == 's');
+                bool is_nm = (t0 == 'N' && t1 == 'M');
+                bool is_nh = (t0 == 'N' && t1 == 'H');
+                bool is_cg = (t0 == 'C' && t1 == 'G');
+                bool is_ub = (umi_tag.size() == 2 && t0 == umi_tag[0] && t1 == umi_tag[1]);
+                bool is_cb = (cb_tag.size() == 2 && t0 == cb_tag[0] && t1 == cb_tag[1]);
+
+                auto set_int_tag = [&](int64_t v) {
+                    if (is_nm) nm_val = static_cast<int32_t>(std::max<int64_t>(0, v));
+                    else if (is_nh && v >= 1) nh_val = static_cast<uint16_t>(std::min<int64_t>(65535, v));
+                };
+
+                if (vt == 'A') {
+                    if (off + 1 > block_size) break;
+                    char v = static_cast<char>(p[off]); off += 1;
+                    if (is_xs) xs_tag = v; else if (is_ts) ts_tag = v;
+                } else if (vt == 'c') {
+                    if (off + 1 > block_size) break;
+                    int8_t v = static_cast<int8_t>(p[off]); off += 1; set_int_tag(v);
+                } else if (vt == 'C') {
+                    if (off + 1 > block_size) break;
+                    uint8_t v = p[off]; off += 1; set_int_tag(v);
+                } else if (vt == 's') {
+                    if (off + 2 > block_size) break;
+                    int16_t v = 0; std::memcpy(&v, p + off, 2); off += 2; set_int_tag(v);
+                } else if (vt == 'S') {
+                    if (off + 2 > block_size) break;
+                    uint16_t v = 0; std::memcpy(&v, p + off, 2); off += 2; set_int_tag(v);
+                } else if (vt == 'i') {
+                    if (off + 4 > block_size) break;
+                    int32_t v = 0; std::memcpy(&v, p + off, 4); off += 4; set_int_tag(v);
+                } else if (vt == 'I') {
+                    if (off + 4 > block_size) break;
+                    uint32_t v = 0; std::memcpy(&v, p + off, 4); off += 4; set_int_tag(v);
+                } else if (vt == 'f') {
+                    if (off + 4 > block_size) break;
+                    off += 4;
+                } else if (vt == 'Z' || vt == 'H') {
+                    size_t z_start = off;
+                    while (off < block_size && p[off] != 0) ++off;
+                    if (vt == 'Z') {
+                        size_t zlen = off - z_start;
+                        if (zlen == 1) {
+                            char zv = static_cast<char>(p[z_start]);
+                            if (zv == '+' || zv == '-') {
+                                if (is_xs) xs_tag = zv; else if (is_ts) ts_tag = zv;
+                            }
+                        }
+                        if (zlen > 0) {
+                            if (is_ub) encode_umi_2bit(reinterpret_cast<const char*>(p + z_start), zlen, umi_b, umi_l);
+                            else if (is_cb && cb_intern && cb_names) {
+                                std::string cbs(reinterpret_cast<const char*>(p + z_start), zlen);
+                                auto it = cb_intern->find(cbs);
+                                if (it != cb_intern->end()) cid = it->second;
+                                else {
+                                    cid = static_cast<uint32_t>(cb_names->size() + 1);
+                                    cb_names->push_back(cbs);
+                                    (*cb_intern)[std::move(cbs)] = cid;
+                                }
+                            }
                         }
                     }
-                    if (zlen > 0) {
-                        if (is_ub) rec.umi.assign(reinterpret_cast<const char*>(p + z_start), zlen);
-                        else if (is_cb) rec.cb.assign(reinterpret_cast<const char*>(p + z_start), zlen);
+                    if (off < block_size) ++off;
+                } else if (vt == 'B') {
+                    if (off + 5 > block_size) break;
+                    char sub = static_cast<char>(p[off]);
+                    uint32_t cnt = 0; std::memcpy(&cnt, p + off + 1, 4);
+                    off += 5;
+                    size_t esz = (sub == 'c' || sub == 'C') ? 1 : ((sub == 's' || sub == 'S') ? 2 : 4);
+                    if (static_cast<uint64_t>(cnt) * esz > block_size - off) break;
+                    if (is_cg && (sub == 'I' || sub == 'i') && cnt > 0) { cg_ptr = p + off; cg_cnt = cnt; }
+                    off += static_cast<size_t>(cnt) * esz;
+                } else {
+                    break;
+                }
+            }
+
+            const uint8_t* use_cig_ptr = cg_ptr ? cg_ptr : (p + cigar_off);
+            uint32_t use_cig_n = cg_ptr ? cg_cnt : static_cast<uint32_t>(n_cigar_op);
+
+            rec.exons.clear();
+            rec.introns.clear();
+            int32_t cur = pos, blk_s = pos, aln_bp = 0;
+            bool in_blk = false;
+            for (uint32_t ci = 0; ci < use_cig_n; ++ci) {
+                uint32_t cw = 0; std::memcpy(&cw, use_cig_ptr + static_cast<size_t>(ci) * 4, 4);
+                uint32_t op = cw & 0xFu;
+                int32_t len = static_cast<int32_t>(cw >> 4);
+                if (op == 0 || op == 7 || op == 8) {
+                    if (!in_blk) { blk_s = cur; in_blk = true; }
+                    cur += len; aln_bp += len;
+                } else if (op == 2) {
+                    if (!in_blk) { blk_s = cur; in_blk = true; }
+                    cur += len; aln_bp += len;
+                } else if (op == 1) {
+                    aln_bp += len;
+                } else if (op == 3) {
+                    if (len >= 20) {
+                        if (in_blk && cur > blk_s) {
+                            rec.exons.push_back({blk_s, cur});
+                            rec.introns.push_back({cur, cur + len});
+                        } else if (!rec.introns.empty() && rec.introns.back().second == cur) {
+                            // Coalesce adjacent N operations cleanly so exons.size() == introns.size() + 1
+                            rec.introns.back().second = cur + len;
+                        }
+                        cur += len; in_blk = false;
+                    } else {
+                        if (!in_blk) { blk_s = cur; in_blk = true; }
+                        cur += len;
                     }
                 }
-                if (off < block_size) ++off;
-            } else if (vt == 'B') {
-                if (off + 5 > block_size) break;
-                char sub_t = static_cast<char>(p[off]);
-                uint32_t cnt = read_leu32(p + off + 1);
-                off += 5;
-                size_t esz = 1;
-                if (sub_t == 's' || sub_t == 'S') esz = 2;
-                else if (sub_t == 'i' || sub_t == 'I' || sub_t == 'f') esz = 4;
-                off += static_cast<size_t>(cnt) * esz;
-            } else {
-                break;
+            }
+            if (in_blk && cur > blk_s) rec.exons.push_back({blk_s, cur});
+            while (!rec.introns.empty() && rec.introns.size() >= rec.exons.size()) rec.introns.pop_back();
+            if (rec.exons.empty()) continue;
+
+            rec.ref_id = local_to_global[l_ref_id];
+            rec.next_ref_id = (l_next_ref >= 0 && static_cast<size_t>(l_next_ref) < local_to_global.size()) ? local_to_global[l_next_ref] : -1;
+            rec.next_pos = l_next_pos;
+            rec.start = rec.exons.front().first;
+            rec.end = rec.exons.back().second;
+            if (ref_lens[l_ref_id] > 0 && rec.end > ref_lens[l_ref_id]) continue;
+            rec.flag = flag;
+            rec.nh = nh_val;
+            rec.mapq = mapq;
+            rec.qname_hash = qh;
+            rec.cell_id = cid;
+            rec.umi_bits = umi_b;
+            rec.umi_len = umi_l;
+
+            double er = (nm_val >= 0 && aln_bp > 0) ? (static_cast<double>(nm_val) / static_cast<double>(aln_bp)) : 0.005;
+            rec.err_rate = static_cast<float>(std::max(0.002, std::min(0.25, er)));
+
+            char st = 0;
+            if (xs_tag == '+' || xs_tag == '-') st = xs_tag;
+            else if (ts_tag == '+' || ts_tag == '-') {
+                bool is_rev = (flag & 0x10u) != 0;
+                st = (ts_tag == '+') ? (is_rev ? '-' : '+') : (is_rev ? '+' : '-');
+            }
+            rec.strand = st;
+            return true;
+        }
+        return false;
+    }
+};
+
+struct LibraryCalibration {
+    int se_mode = 3;
+    int pe_mode = 3;
+    double bg_density_per_bp = 0.0;
+    double phi_lib = 0.05;
+    double med_read_len_bp = 150.0;
+    double p90_read_len_bp = 150.0;
+    bool has_long_reads = false;
+    std::unordered_map<std::string, double> global_motif_cnts;
+    double global_motif_tot = 0.0;
+    std::unordered_set<std::string> global_canon_motifs;
+    int n_loci_est = 100;
+    std::unordered_map<std::string, std::vector<uint32_t>> bins_by_chrom;
+};
+
+struct GuideAnnotation {
+    bool active = false;
+    std::unordered_map<std::string, std::set<std::tuple<char, int32_t, int32_t>>> introns_by_chrom;
+
+    bool load_gtf(const std::string& path) {
+        active = false;
+        introns_by_chrom.clear();
+        if (path.empty()) return true;
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+        struct TxEx { std::string chrom; char strand; std::vector<std::pair<int32_t, int32_t>> ex; };
+        std::unordered_map<std::string, TxEx> txs;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            size_t p1 = line.find('\t'); if (p1 == std::string::npos) continue;
+            size_t p2 = line.find('\t', p1 + 1); if (p2 == std::string::npos) continue;
+            size_t p3 = line.find('\t', p2 + 1); if (p3 == std::string::npos) continue;
+            if (line.compare(p2 + 1, p3 - p2 - 1, "exon") != 0) continue;
+            size_t p4 = line.find('\t', p3 + 1); if (p4 == std::string::npos) continue;
+            size_t p5 = line.find('\t', p4 + 1); if (p5 == std::string::npos) continue;
+            size_t p6 = line.find('\t', p5 + 1); if (p6 == std::string::npos) continue;
+            size_t p7 = line.find('\t', p6 + 1); if (p7 == std::string::npos) continue;
+            size_t p8 = line.find('\t', p7 + 1); if (p8 == std::string::npos) continue;
+            std::string chrom = line.substr(0, p1);
+            int32_t s1 = std::stoi(line.substr(p3 + 1, p4 - p3 - 1));
+            int32_t e1 = std::stoi(line.substr(p4 + 1, p5 - p4 - 1));
+            char st = (p7 > p6 + 1) ? line[p6 + 1] : '.';
+            size_t ti = line.find("transcript_id", p8 + 1);
+            if (ti == std::string::npos) continue;
+            size_t q1 = line.find('"', ti);
+            if (q1 == std::string::npos) continue;
+            size_t q2 = line.find('"', q1 + 1);
+            if (q2 == std::string::npos) continue;
+            std::string tid = line.substr(q1 + 1, q2 - q1 - 1);
+            auto& rec = txs[tid];
+            if (rec.chrom.empty()) { rec.chrom = std::move(chrom); rec.strand = st; }
+            rec.ex.push_back({s1 - 1, e1});
+        }
+        for (auto& kv : txs) {
+            auto& ex = kv.second.ex;
+            if (ex.size() < 2) continue;
+            std::sort(ex.begin(), ex.end());
+            auto& dst = introns_by_chrom[kv.second.chrom];
+            for (size_t i = 0; i + 1 < ex.size(); ++i) {
+                if (ex[i + 1].first > ex[i].second) dst.insert({kv.second.strand, ex[i].second, ex[i + 1].first});
             }
         }
-
-        // Empirical per-read error rate
-        double er = 0.005;
-        if (nm_val >= 0 && aln_bp > 0) {
-            er = static_cast<double>(nm_val) / static_cast<double>(std::max(aln_bp, 1));
-        } else if (aln_bp > 0) {
-            er = static_cast<double>(indel_bp) / static_cast<double>(std::max(aln_bp, 1));
-        }
-        rec.err_rate = static_cast<float>(std::max(0.002, std::min(0.25, er)));
-
-        // Strand from XS / ts / splice dinucleotides
-        if (xs_tag == '+' || xs_tag == '-') {
-            rec.strand = xs_tag;
-        } else if (ts_tag == '+' || ts_tag == '-') {
-            bool is_rev = (flag & 0x10u) != 0;
-            if (ts_tag == '+') rec.strand = is_rev ? '-' : '+';
-            else rec.strand = is_rev ? '+' : '-';
-        } else if (!rec.introns.empty() && local_fasta[ref_id] != nullptr) {
-            const std::string* fseq = local_fasta[ref_id];
-            int vp = 0, vm = 0;
-            std::string m_str;
-            for (const auto& iv : rec.introns) {
-                if (get_dinuc_motif_code(fseq, iv.first, iv.second, '+', m_str)) {
-                    if (m_str == "GTAG" || m_str == "GCAG" || m_str == "ATAC") ++vp;
-                    else if (m_str == "CTAC" || m_str == "CTGC" || m_str == "GTAT") ++vm;
-                }
-            }
-            if (vp > vm) rec.strand = '+';
-            else if (vm > vp) rec.strand = '-';
-        }
-
-        out_reads.push_back(std::move(rec));
+        active = true;
+        return true;
     }
 
-    gzclose(fp);
-    return 0;
-}
+    bool has_intron(const std::string& chrom, char strand, int32_t s, int32_t e) const {
+        if (!active) return false;
+        auto it = introns_by_chrom.find(chrom);
+        if (it == introns_by_chrom.end()) return false;
+        return it->second.count({strand, s, e}) > 0 || it->second.count({'.', s, e}) > 0;
+    }
+};
 
-// Assemble one genomic same-strand locus in pure C++20 -> unified solve_locus_internal
-static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
+static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     const std::string& chrom,
     char strand,
     int locus_idx,
     const std::vector<const BamReadRec*>& reads,
     const std::string* chrom_seq,
-    int n_loci_total,
-    double bg_density_per_bp,
-    double phi_disp,
-    bool use_umi = false
+    const LibraryCalibration& cal,
+    const GuideAnnotation& guide,
+    bool use_umi,
+    const std::set<std::pair<int32_t, int32_t>>& valid_introns,
+    const std::map<std::pair<int32_t, int32_t>, std::pair<int32_t, int32_t>>& raw_to_snapped,
+    const std::map<std::pair<int32_t, int32_t>, double>& intron_cnts
 ) {
+    (void)chrom_seq;
+    (void)guide;
     if (reads.size() < 2) return {};
+    double phi_disp = use_umi ? 0.0 : cal.phi_lib;
 
-    // 1. Snap & validate introns via inverse-variance Bayes posterior + local Channel-MDL
-    std::map<std::pair<int32_t, int32_t>, int> raw_cnt;
-    std::map<std::pair<int32_t, int32_t>, double> raw_err;
-    for (const auto* r : reads) {
-        for (size_t ii = 0; ii < r->introns.size(); ++ii) {
-            const auto& iv = r->introns[ii];
-            raw_cnt[iv] += 1;
-            raw_err[iv] += r->err_rate;
-        }
-    }
-
-    std::unordered_map<std::string, double> motif_cnts;
-    double tot_m = 0.0;
-    std::string m_tmp;
-    if (chrom_seq && !raw_cnt.empty()) {
-        for (const auto& kv : raw_cnt) {
-            if (kv.second >= 2 && get_dinuc_motif_code(chrom_seq, kv.first.first, kv.first.second, strand, m_tmp)) {
-                motif_cnts[m_tmp] += kv.second;
-                tot_m += kv.second;
-            }
-        }
-    }
-    std::unordered_set<std::string> canon_motifs;
-    if (tot_m > 0.0) {
-        for (const auto& kv : motif_cnts) {
-            if (kv.second >= 0.01 * tot_m) canon_motifs.insert(kv.first);
-        }
-    }
-    auto is_canon = [&](int32_t s, int32_t e) -> bool {
-        if (!chrom_seq || canon_motifs.empty()) return true;
-        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return false;
-        return canon_motifs.count(m_tmp) > 0;
-    };
-    auto log_motif_prior = [&](int32_t s, int32_t e) -> double {
-        if (!chrom_seq) return 0.0;
-        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return -5.5;
-        double c = motif_cnts.count(m_tmp) ? motif_cnts[m_tmp] : 0.0;
-        if (m_tmp == "GTAG") c += 50.0;
-        else if (m_tmp == "GCAG" || m_tmp == "ATAC") c += 5.0;
-        return std::log((c + 0.5) / (tot_m + 55.0 + 128.0));
-    };
-
-    std::vector<std::pair<int32_t, int32_t>> sorted_raw;
-    sorted_raw.reserve(raw_cnt.size());
-    for (const auto& kv : raw_cnt) sorted_raw.push_back(kv.first);
-    std::sort(sorted_raw.begin(), sorted_raw.end(), [&](const auto& a, const auto& b) {
-        if (raw_cnt[a] != raw_cnt[b]) return raw_cnt[a] > raw_cnt[b];
-        return a < b;
-    });
-
-    struct IvCluster {
-        int32_t as_, ae_;
-        int rad;
-        std::vector<std::pair<int32_t, int32_t>> members;
-    };
-    std::vector<IvCluster> clusters;
-    std::unordered_map<int32_t, std::vector<int>> anchor_buckets;
-
-    for (const auto& iv : sorted_raw) {
-        int32_t s = iv.first, e = iv.second;
-        double meps = raw_err[iv] / std::max(raw_cnt[iv], 1);
-        bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : false;
-        int rad = (meps < 0.015 && ic) ? 0 : std::max(1, std::min(8, static_cast<int>(std::ceil(2.5 * std::sqrt(meps * 25.0)))));
-        int best_cid = -1, best_d = 1000000;
-        if (rad > 0) {
-            int32_t b0 = s / 32;
-            for (int32_t b = b0 - 1; b <= b0 + 1; ++b) {
-                auto bit = anchor_buckets.find(b);
-                if (bit == anchor_buckets.end()) continue;
-                for (int cid : bit->second) {
-                    const auto& cl = clusters[cid];
-                    if (ic && raw_cnt[iv] >= 2 && is_canon(cl.as_, cl.ae_) && (s != cl.as_ || e != cl.ae_)) {
-                        int anchor_c = raw_cnt[cl.members[0]];
-                        if (local_channel_mdl_branch_test(static_cast<double>(raw_cnt[iv]),
-                                                          static_cast<double>(anchor_c + raw_cnt[iv]),
-                                                          std::max(meps, 0.002), std::max(phi_disp, 0.05), 2,
-                                                          std::max<int>(static_cast<int>(sorted_raw.size()), 1))) {
-                            continue;
-                        }
-                    }
-                    int reff = std::max(rad, cl.rad);
-                    int ds = std::abs(s - cl.as_), de = std::abs(e - cl.ae_);
-                    if (ds <= reff && de <= reff && ds + de < best_d) {
-                        best_d = ds + de;
-                        best_cid = cid;
-                    }
-                }
-            }
-        }
-        if (best_cid >= 0) {
-            clusters[best_cid].members.push_back(iv);
-        } else {
-            int cid = static_cast<int>(clusters.size());
-            clusters.push_back({s, e, rad, {iv}});
-            anchor_buckets[s / 32].push_back(cid);
-        }
-    }
-
-    std::map<std::pair<int32_t, int32_t>, std::pair<int32_t, int32_t>> raw_to_snapped;
-    std::map<std::pair<int32_t, int32_t>, double> intron_cnts, intron_meps;
-    for (const auto& cl : clusters) {
-        int tot_c = 0;
-        double err_s = 0.0;
-        for (const auto& m : cl.members) { tot_c += raw_cnt[m]; err_s += raw_err[m]; }
-        double meps = err_s / std::max(tot_c, 1);
-        std::set<std::pair<int32_t, int32_t>> cands(cl.members.begin(), cl.members.end());
-        if (chrom_seq && meps >= 0.02) {
-            int lim = std::min(cl.rad, 4);
-            for (int ds = -lim; ds <= lim; ++ds) {
-                for (int de = -lim; de <= lim; ++de) {
-                    if (std::abs(ds) + std::abs(de) <= std::min(cl.rad, 5) && (cl.ae_ + de) - (cl.as_ + ds) >= 20)
-                        cands.insert({cl.as_ + ds, cl.ae_ + de});
-                }
-            }
-        }
-        std::pair<int32_t, int32_t> best_c = cl.members[0];
-        double best_sc = -1e18;
-        for (const auto& c : cands) {
-            double ll = 0.0;
-            for (const auto& iv_m : cl.members) {
-                double dm = std::abs(iv_m.first - c.first) + std::abs(iv_m.second - c.second);
-                double em = raw_err[iv_m] / std::max(raw_cnt[iv_m], 1);
-                double sig = std::max(0.3, 2.0 * std::sqrt(std::max(em, 0.002) * 25.0));
-                ll -= raw_cnt[iv_m] * (dm / sig);
-            }
-            double sc = ll + log_motif_prior(c.first, c.second);
-            if (sc > best_sc) { best_sc = sc; best_c = c; }
-        }
-        for (const auto& iv_m : cl.members) raw_to_snapped[iv_m] = best_c;
-        intron_cnts[best_c] += static_cast<double>(tot_c);
-        intron_meps[best_c] = meps;
-    }
-
-    // Donor/acceptor local depths
-    std::map<int32_t, double> donor_d, acc_d;
-    for (const auto& kv : intron_cnts) {
-        donor_d[kv.first.first] += kv.second;
-        acc_d[kv.first.second] += kv.second;
-    }
-    std::vector<int32_t> all_donors, all_accs;
-    for (const auto& kv : donor_d) all_donors.push_back(kv.first);
-    for (const auto& kv : acc_d) all_accs.push_back(kv.first);
-    if (!all_donors.empty()) {
-        for (const auto* r : reads) {
-            for (const auto& bk : r->exons) {
-                if (bk.second - bk.first < 10) continue;
-                auto i0 = std::lower_bound(all_donors.begin(), all_donors.end(), bk.first + 5);
-                auto i1 = std::upper_bound(all_donors.begin(), all_donors.end(), bk.second - 5);
-                for (auto it = i0; it < i1; ++it) donor_d[*it] += 1.0;
-                auto j0 = std::lower_bound(all_accs.begin(), all_accs.end(), bk.first + 5);
-                auto j1 = std::upper_bound(all_accs.begin(), all_accs.end(), bk.second - 5);
-                for (auto it = j0; it < j1; ++it) acc_d[*it] += 1.0;
-            }
-        }
-    }
-
-    double max_iv_cnt = 1.0;
-    for (const auto& kv : intron_cnts) max_iv_cnt = std::max(max_iv_cnt, kv.second);
-    std::set<std::pair<int32_t, int32_t>> valid_introns;
-    int n_iv_tests = std::max(static_cast<int>(intron_cnts.size()), 1);
-    for (const auto& kv : intron_cnts) {
-        int32_t s = kv.first.first, e = kv.first.second;
-        double cnt = kv.second;
-        double pd = std::max({donor_d[s], acc_d[e], cnt});
-        double meps = intron_meps[kv.first];
-        bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : true;
-        if (cnt < 2.0) continue;
-        // Single continuous two-base junction error rate: meps^2 (1e-3 floor; 5x for non-canonical motifs)
-        double eps_j = std::max(0.001, meps * meps) * (ic ? 1.0 : 5.0);
-        double eff_p = ic ? pd : std::max(pd, 0.25 * max_iv_cnt);
-        if (local_channel_mdl_branch_test(cnt, eff_p, std::min(0.25, eps_j),
-                                          std::max(phi_disp, 0.05), ic ? 3 : 16, n_iv_tests)) {
-            valid_introns.insert(kv.first);
-        }
-    }
-
-    // 2. Split reads across invalid glitch introns into clean fragments
     struct CleanFrag {
         const BamReadRec* r;
+        double r_weight;
         std::vector<std::pair<int32_t, int32_t>> blocks;
         std::vector<std::pair<int32_t, int32_t>> ivs;
     };
     std::vector<CleanFrag> clean_reads;
     clean_reads.reserve(reads.size());
     for (const auto* r : reads) {
+        double rw = 1.0 / static_cast<double>(std::max<uint16_t>(r->nh, 1));
         if (r->introns.empty()) {
-            clean_reads.push_back({r, r->exons, {}});
+            clean_reads.push_back({r, rw, r->exons, {}});
             continue;
         }
         std::vector<std::pair<int32_t, int32_t>> cb, civ;
-        int32_t seg_s = r->start;
-        for (const auto& iv : r->introns) {
-            auto it = raw_to_snapped.find(iv);
-            if (it != raw_to_snapped.end() && valid_introns.count(it->second)) {
-                auto sn = it->second;
-                if (sn.first > seg_s) cb.push_back({seg_s, sn.first});
-                civ.push_back(sn);
-                seg_s = std::max(seg_s, sn.second);
+        cb.push_back(r->exons[0]);
+        for (size_t i = 0; i < r->introns.size() && i + 1 < r->exons.size(); ++i) {
+            auto it_s = raw_to_snapped.find(r->introns[i]);
+            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : r->introns[i];
+            if (valid_introns.count(sn)) {
+                cb.back().second = sn.first;
+                auto nxt = r->exons[i + 1];
+                nxt.first = sn.second;
+                if (nxt.second > nxt.first) { cb.push_back(nxt); civ.push_back(sn); }
             } else {
-                if (!civ.empty()) {
-                    if (iv.first > seg_s) cb.push_back({seg_s, iv.first});
-                    clean_reads.push_back({r, std::move(cb), std::move(civ)});
-                }
+                if (!cb.empty() && cb.back().second > cb.back().first)
+                    clean_reads.push_back({r, rw, std::move(cb), std::move(civ)});
                 cb.clear(); civ.clear();
-                seg_s = iv.second;
+                cb.push_back(r->exons[i + 1]);
             }
         }
-        if (!civ.empty()) {
-            if (r->end > seg_s) cb.push_back({seg_s, r->end});
-            if (!cb.empty()) clean_reads.push_back({r, std::move(cb), std::move(civ)});
-        }
+        if (!cb.empty() && cb.back().second > cb.back().first)
+            clean_reads.push_back({r, rw, std::move(cb), std::move(civ)});
     }
     if (clean_reads.size() < 2) return {};
 
-    // 3. Sweep-line exonic coverage islands
-    std::vector<std::pair<int32_t, int>> events;
-    events.reserve(clean_reads.size() * 4);
+    std::vector<std::pair<int32_t, int32_t>> cov_ev;
+    cov_ev.reserve(clean_reads.size() * 4);
     for (const auto& cf : clean_reads) {
         for (const auto& bk : cf.blocks) {
-            if (bk.second > bk.first) {
-                events.push_back({bk.first, 1});
-                events.push_back({bk.second, -1});
-            }
+            if (bk.second > bk.first) { cov_ev.push_back({bk.first, 1}); cov_ev.push_back({bk.second, -1}); }
         }
     }
-    if (events.empty()) return {};
-    std::sort(events.begin(), events.end());
-    int min_ex_d = 1;
+    if (cov_ev.empty()) return {};
+    std::sort(cov_ev.begin(), cov_ev.end());
+
     std::vector<std::pair<int32_t, int32_t>> islands;
-    int cov = 0;
-    int32_t isl_s = -1;
-    size_t ie = 0;
-    while (ie < events.size()) {
-        int32_t pos = events[ie].first;
-        while (ie < events.size() && events[ie].first == pos) { cov += events[ie].second; ++ie; }
-        if (cov >= min_ex_d && isl_s < 0) isl_s = pos;
-        else if (cov < min_ex_d && isl_s >= 0) {
-            if (pos > isl_s) {
-                if (!islands.empty() && isl_s - islands.back().second <= 5) islands.back().second = pos;
-                else islands.push_back({isl_s, pos});
+    int depth = 0, cur_s = -1;
+    for (size_t i = 0; i < cov_ev.size(); ) {
+        int32_t pos = cov_ev[i].first;
+        while (i < cov_ev.size() && cov_ev[i].first == pos) { depth += cov_ev[i].second; ++i; }
+        if (depth >= 1 && cur_s < 0) cur_s = pos;
+        else if (depth < 1 && cur_s >= 0) {
+            if (pos > cur_s) {
+                if (!islands.empty() && cur_s - islands.back().second <= 5) islands.back().second = pos;
+                else islands.push_back({cur_s, pos});
             }
-            isl_s = -1;
+            cur_s = -1;
         }
     }
     if (islands.empty()) return {};
 
-    // Snap island boundaries <= 10 bp of validated splice sites
-    std::vector<int32_t> splice_cuts;
-    for (const auto& iv : valid_introns) { splice_cuts.push_back(iv.first); splice_cuts.push_back(iv.second); }
+    std::vector<int32_t> splice_cuts, valid_donors_v, valid_acceptors_v;
+    double max_iv_cnt = 0.0;
+    for (const auto& iv : valid_introns) {
+        splice_cuts.push_back(iv.first); splice_cuts.push_back(iv.second);
+        valid_donors_v.push_back(iv.first); valid_acceptors_v.push_back(iv.second);
+        auto it = intron_cnts.find(iv);
+        if (it != intron_cnts.end()) max_iv_cnt = std::max(max_iv_cnt, it->second);
+    }
     std::sort(splice_cuts.begin(), splice_cuts.end());
     splice_cuts.erase(std::unique(splice_cuts.begin(), splice_cuts.end()), splice_cuts.end());
+    std::sort(valid_donors_v.begin(), valid_donors_v.end());
+    valid_donors_v.erase(std::unique(valid_donors_v.begin(), valid_donors_v.end()), valid_donors_v.end());
+    std::sort(valid_acceptors_v.begin(), valid_acceptors_v.end());
+    valid_acceptors_v.erase(std::unique(valid_acceptors_v.begin(), valid_acceptors_v.end()), valid_acceptors_v.end());
 
-    std::vector<std::pair<int32_t, int32_t>> snapped;
-    for (auto [ia, ib] : islands) {
-        if (!splice_cuts.empty()) {
-            auto it_a = std::lower_bound(splice_cuts.begin(), splice_cuts.end(), ia);
-            if (it_a != splice_cuts.end() && std::abs(*it_a - ia) <= 10) ia = std::min(ia, *it_a);
-            if (it_a != splice_cuts.begin() && std::abs(*(it_a - 1) - ia) <= 10) ia = std::min(ia, *(it_a - 1));
-            auto it_b = std::lower_bound(splice_cuts.begin(), splice_cuts.end(), ib);
-            if (it_b != splice_cuts.end() && std::abs(*it_b - ib) <= 10) ib = std::max(ib, *it_b);
-            if (it_b != splice_cuts.begin() && std::abs(*(it_b - 1) - ib) <= 10) ib = std::max(ib, *(it_b - 1));
+    auto nearest_within = [](const std::vector<int32_t>& vec, int32_t target, int32_t max_d) -> int32_t {
+        if (vec.empty()) return target;
+        auto it = std::lower_bound(vec.begin(), vec.end(), target);
+        int32_t best = target, best_d = max_d + 1;
+        if (it != vec.end() && std::abs(*it - target) < best_d) { best_d = std::abs(*it - target); best = *it; }
+        if (it != vec.begin()) {
+            auto prev = it; --prev;
+            if (std::abs(*prev - target) < best_d) { best_d = std::abs(*prev - target); best = *prev; }
         }
-        if (!snapped.empty() && ia <= snapped.back().second) snapped.back().second = std::max(snapped.back().second, ib);
-        else snapped.push_back({ia, ib});
+        return best;
+    };
+    for (auto& isl : islands) {
+        int32_t na = nearest_within(valid_acceptors_v, isl.first, 10);
+        if (na < isl.second) isl.first = na;
+        int32_t nd = nearest_within(valid_donors_v, isl.second, 10);
+        if (nd > isl.first) isl.second = nd;
     }
 
-    // Paired-end mate-bridged non-intronic dip closure
-    if (snapped.size() >= 2 && !valid_introns.empty()) {
-        std::unordered_map<std::string, std::vector<std::pair<int32_t, int32_t>>> by_q;
+    if (islands.size() >= 2) {
+        std::unordered_map<uint64_t, std::vector<std::pair<int32_t, int32_t>>> q_spans;
         for (const auto& cf : clean_reads) {
-            if ((cf.r->flag & 0x1u) && !(cf.r->flag & 0x8u) && !cf.r->qname.empty()) {
-                by_q[cf.r->qname].push_back({cf.blocks.front().first, cf.blocks.back().second});
-            }
+            if (((cf.r->flag & 0x1u) != 0) && !(cf.r->flag & 0x8u) && cf.r->qname_hash != 0)
+                q_spans[cf.r->qname_hash].push_back({cf.blocks.front().first, cf.blocks.back().second});
         }
         std::vector<std::pair<int32_t, int32_t>> bridges;
-        for (auto& kv : by_q) {
+        for (auto& kv : q_spans) {
             auto& sp = kv.second;
             if (sp.size() >= 2) {
                 std::sort(sp.begin(), sp.end());
-                if (sp.front().second < sp.back().first && sp.back().first - sp.front().second <= 350) {
+                if (sp.front().second < sp.back().first && sp.back().first - sp.front().second <= 350)
                     bridges.push_back({sp.front().second, sp.back().first});
-                }
             }
         }
         std::sort(bridges.begin(), bridges.end());
-        std::vector<std::pair<int32_t, int32_t>> merged_i = {snapped[0]};
-        for (size_t i = 1; i < snapped.size(); ++i) {
-            auto [pa, pb] = merged_i.back();
-            auto [ia, ib] = snapped[i];
-            int32_t gap = ia - pb;
-            bool iv_in_gap = false;
-            for (const auto& iv : valid_introns) {
-                if ((iv.first <= pb + 20 && iv.second >= ia - 20) ||
-                    (iv.first >= pb - 10 && iv.first <= ia + 10) ||
-                    (iv.second >= pb - 10 && iv.second <= ia + 10)) { iv_in_gap = true; break; }
-            }
+        std::vector<std::pair<int32_t, int32_t>> merged;
+        merged.push_back(islands[0]);
+        for (size_t idx = 1; idx < islands.size(); ++idx) {
+            int32_t prev_e = merged.back().second, cur_a = islands[idx].first, gap = cur_a - prev_e;
+            auto sc_it = std::lower_bound(splice_cuts.begin(), splice_cuts.end(), prev_e - 10);
+            bool iv_in_gap = (sc_it != splice_cuts.end() && *sc_it <= cur_a + 10);
             if (!iv_in_gap && (gap <= 50 || (gap <= 350 && !bridges.empty()))) {
                 bool bridged = (gap <= 50);
-                for (const auto& br : bridges) {
-                    if (br.first > pb + 2) break;
-                    if (br.second >= ia - 2) { bridged = true; break; }
+                if (!bridged) {
+                    int n_br = 0;
+                    auto bit = std::lower_bound(bridges.begin(), bridges.end(), std::make_pair(prev_e - 350, int32_t(-1)));
+                    for (; bit != bridges.end() && bit->first <= prev_e + 20; ++bit) {
+                        if (bit->second >= cur_a - 20) { if (++n_br >= 2) { bridged = true; break; } }
+                    }
                 }
-                if (bridged) { merged_i.back().second = ib; continue; }
+                if (bridged) { merged.back().second = std::max(merged.back().second, islands[idx].second); continue; }
             }
-            merged_i.push_back({ia, ib});
+            merged.push_back(islands[idx]);
         }
-        islands = std::move(merged_i);
-    } else {
-        islands = std::move(snapped);
+        islands = std::move(merged);
     }
 
-    // 4. Cut covered islands strictly at validated splice coordinates -> atomic intervals
     std::vector<std::pair<int32_t, int32_t>> raw_intervals;
     for (auto [ia, ib] : islands) {
         auto i0 = std::upper_bound(splice_cuts.begin(), splice_cuts.end(), ia);
@@ -779,7 +767,6 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
     }
     if (raw_intervals.empty()) return {};
 
-    // Prune pure retained-intron noise segments (same exact rule as ref_graph.py)
     int n_raw = static_cast<int>(raw_intervals.size());
     std::vector<double> seg_full(n_raw, 0.0), seg_ov(n_raw, 0.0);
     for (const auto& cf : clean_reads) {
@@ -792,30 +779,46 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
                 int32_t ov = std::min(ib, bk.second) - std::max(ia, bk.first);
                 if (ov > 0) {
                     int32_t ilen = ib - ia;
-                    if (ov >= std::min(10, std::max(1, ilen / 2))) seg_ov[idx] += 1.0;
-                    if (ov >= static_cast<int32_t>(0.8 * ilen) || (bk.first <= ia && bk.second >= ib)) seg_full[idx] += 1.0;
+                    if (ov >= std::min(10, std::max(1, ilen / 2))) seg_ov[idx] += cf.r_weight;
+                    if (ov >= static_cast<int32_t>(0.8 * ilen) || (bk.first <= ia && bk.second >= ib)) seg_full[idx] += cf.r_weight;
                 }
             }
         }
     }
 
+    std::vector<double> skip_w_vec(n_raw, 0.0);
+    {
+        struct IvEv { int32_t pos; double delta; };
+        std::vector<IvEv> evs;
+        evs.reserve(valid_introns.size() * 2);
+        for (const auto& iv : valid_introns) {
+            auto it = intron_cnts.find(iv);
+            double w = (it != intron_cnts.end()) ? it->second : 0.0;
+            if (w > 0.0) { evs.push_back({iv.first, w}); evs.push_back({iv.second, -w}); }
+        }
+        std::sort(evs.begin(), evs.end(), [](const IvEv& a, const IvEv& b) { return a.pos < b.pos; });
+        double cur_skip = 0.0;
+        size_t ei = 0;
+        for (int idx = 0; idx < n_raw; ++idx) {
+            int32_t ia = raw_intervals[idx].first;
+            while (ei < evs.size() && evs[ei].pos <= ia) { cur_skip += evs[ei].delta; ++ei; }
+            skip_w_vec[idx] = std::max(0.0, cur_skip);
+        }
+    }
+
+    std::unordered_set<int32_t> donor_set(valid_donors_v.begin(), valid_donors_v.end());
+    std::unordered_set<int32_t> acc_set(valid_acceptors_v.begin(), valid_acceptors_v.end());
     std::vector<std::pair<int32_t, int32_t>> kept;
     for (int idx = 0; idx < n_raw; ++idx) {
         auto [ia, ib] = raw_intervals[idx];
-        double skip_w = 0.0;
-        for (const auto& iv : valid_introns) {
-            if (iv.first <= ia && iv.second >= ib) skip_w += intron_cnts[iv];
-        }
-        bool is_canon_ex = false;
-        for (const auto& iv : valid_introns) {
-            if (iv.first == ib || iv.second == ia) { is_canon_ex = true; break; }
-        }
+        bool is_canon_ex = (donor_set.count(ib) > 0 || acc_set.count(ia) > 0);
         if (is_canon_ex) {
             if (seg_ov[idx] >= 1.0) kept.push_back({ia, ib});
             continue;
         }
+        double skip_w = skip_w_vec[idx];
         if (skip_w > 0.0) {
-            if (ib - ia < 20) continue;  // exclude <20 bp intronic alignment overhang stubs
+            if (ib - ia < 20) continue;
             double cov_s = seg_full[idx];
             if (cov_s < 2.0) continue;
             if (!local_channel_mdl_branch_test(cov_s, cov_s + skip_w, 0.05, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1)))
@@ -827,36 +830,27 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         }
     }
     if (kept.empty()) return {};
-
-    // Order nodes in transcript 5' -> 3' order!
     if (strand == '-') std::reverse(kept.begin(), kept.end());
     int n_nodes = static_cast<int>(kept.size());
 
-    // Build genomic-sorted lookup table for fast O(log N) read-to-node mapping
-    std::vector<std::tuple<int32_t, int32_t, int>> g_idx(n_nodes);
-    for (int v = 0; v < n_nodes; ++v) g_idx[v] = {kept[v].first, kept[v].second, v};
-    std::sort(g_idx.begin(), g_idx.end());
+    std::vector<std::pair<int32_t, int>> kept_by_start(n_nodes);
+    for (int i = 0; i < n_nodes; ++i) kept_by_start[i] = {kept[i].first, i};
+    std::sort(kept_by_start.begin(), kept_by_start.end());
 
-    // 5. Map each clean read fragment to node path + pair mates
-    struct RawMeuRec {
-        std::vector<int> path, mate_path;
-        double weight = 1.0;
-        int32_t start_bp = 0, end_bp = 0;
-        float err_rate = 0.005f;
-        std::string umi;
-        std::string cb;
-        bool is_single_mol_long = false;
-    };
     auto map_blocks = [&](const std::vector<std::pair<int32_t, int32_t>>& blks) -> std::vector<int> {
         std::vector<int> nodes;
         for (const auto& bk : blks) {
-            auto it = std::lower_bound(g_idx.begin(), g_idx.end(), bk.first,
-                [](const auto& t, int32_t val) { return std::get<1>(t) <= val; });
-            for (; it != g_idx.end(); ++it) {
-                int32_t ia = std::get<0>(*it), ib = std::get<1>(*it);
+            auto it = std::lower_bound(kept_by_start.begin(), kept_by_start.end(), std::make_pair(bk.first, -1));
+            if (it != kept_by_start.begin()) {
+                auto prev = it; --prev;
+                if (kept[prev->second].second > bk.first) it = prev;
+            }
+            for (; it != kept_by_start.end(); ++it) {
+                int nid = it->second;
+                auto [ia, ib] = kept[nid];
                 if (ia >= bk.second) break;
                 int32_t ov = std::min(ib, bk.second) - std::max(ia, bk.first);
-                if (ov >= std::min(5, std::max(1, (ib - ia) / 2))) nodes.push_back(std::get<2>(*it));
+                if (ov > 0 && ov >= std::min(5, std::max(1, (ib - ia) / 2))) nodes.push_back(nid);
             }
         }
         std::sort(nodes.begin(), nodes.end());
@@ -864,140 +858,148 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         return nodes;
     };
 
-    std::unordered_map<std::string, std::vector<std::pair<std::vector<int>, const BamReadRec*>>> pe_groups;
+    struct RawMeuRec {
+        std::vector<int> path, mate_path;
+        double weight = 1.0;
+        int32_t start_bp = 0, end_bp = 0;
+        float err_rate = 0.005f;
+        uint32_t cell_id = 0;
+        uint64_t umi_bits = 0;
+        uint8_t umi_len = 0;
+        bool is_single_mol_long = false;
+    };
+
+    std::unordered_map<uint64_t, std::vector<std::tuple<std::vector<int>, const BamReadRec*, double>>> pe_groups;
     std::vector<RawMeuRec> raw_meus;
     raw_meus.reserve(clean_reads.size());
     for (const auto& cf : clean_reads) {
         auto p = map_blocks(cf.blocks);
         if (p.empty()) continue;
         bool is_paired = ((cf.r->flag & 0x1u) != 0) && ((cf.r->flag & 0x8u) == 0);
-        if (is_paired && !cf.r->qname.empty()) {
-            pe_groups[cf.r->qname].push_back({std::move(p), cf.r});
+        if (is_paired && cf.r->qname_hash != 0) {
+            pe_groups[cf.r->qname_hash].push_back({std::move(p), cf.r, cf.r_weight});
         } else {
             int32_t aln_bp = 0;
             for (const auto& bk : cf.blocks) aln_bp += (bk.second - bk.first);
             bool sml = ((cf.r->flag & 0x1u) == 0) && (aln_bp >= 250) && ((cf.r->end - cf.r->start) >= 300);
-            raw_meus.push_back({std::move(p), {}, 1.0, cf.r->start, cf.r->end, cf.r->err_rate, cf.r->umi, cf.r->cb, sml});
+            raw_meus.push_back({std::move(p), {}, cf.r_weight, cf.r->start, cf.r->end, cf.r->err_rate,
+                                cf.r->cell_id, cf.r->umi_bits, cf.r->umi_len, sml});
         }
     }
     for (auto& kv : pe_groups) {
         auto& ml = kv.second;
         if (ml.size() == 1) {
-            raw_meus.push_back({std::move(ml[0].first), {}, 1.0, ml[0].second->start, ml[0].second->end, ml[0].second->err_rate, ml[0].second->umi, ml[0].second->cb});
+            const auto* r0 = std::get<1>(ml[0]);
+            raw_meus.push_back({std::move(std::get<0>(ml[0])), {}, std::get<2>(ml[0]), r0->start, r0->end,
+                                r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false});
         } else {
-            std::sort(ml.begin(), ml.end(), [](const auto& a, const auto& b) { return a.first.front() < b.first.front(); });
-            const auto& p1 = ml[0].first;
-            const auto& p2 = ml[1].first;
-            int32_t sb = std::min(ml[0].second->start, ml[1].second->start);
-            int32_t eb = std::max(ml[0].second->end, ml[1].second->end);
-            float er = std::min(ml[0].second->err_rate, ml[1].second->err_rate);
+            std::sort(ml.begin(), ml.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a).front() < std::get<0>(b).front();
+            });
+            const auto& p1 = std::get<0>(ml[0]);
+            const auto& p2 = std::get<0>(ml[1]);
+            const auto* r0 = std::get<1>(ml[0]);
+            const auto* r1 = std::get<1>(ml[1]);
+            double w_m = std::min(std::get<2>(ml[0]), std::get<2>(ml[1]));
+            int32_t sb = std::min(r0->start, r1->start);
+            int32_t eb = std::max(r0->end, r1->end);
+            float er = std::min(r0->err_rate, r1->err_rate);
+            uint32_t cid = r0->cell_id ? r0->cell_id : r1->cell_id;
+            uint64_t ub = r0->umi_len ? r0->umi_bits : r1->umi_bits;
+            uint8_t ul = r0->umi_len ? r0->umi_len : r1->umi_len;
             if (p1.back() >= p2.front()) {
                 int jpos = -1;
                 for (size_t k_i = 0; k_i < p1.size(); ++k_i) if (p1[k_i] == p2.front()) { jpos = static_cast<int>(k_i); break; }
                 bool compat = (jpos >= 0);
                 if (compat) {
-                    for (size_t k_i = 0; k_i + static_cast<size_t>(jpos) < p1.size() && k_i < p2.size(); ++k_i) {
+                    for (size_t k_i = 0; k_i + static_cast<size_t>(jpos) < p1.size() && k_i < p2.size(); ++k_i)
                         if (p1[static_cast<size_t>(jpos) + k_i] != p2[k_i]) { compat = false; break; }
-                    }
                 }
                 if (compat) {
                     std::vector<int> comb(p1.begin(), p1.begin() + jpos);
                     comb.insert(comb.end(), p2.begin(), p2.end());
-                    raw_meus.push_back({std::move(comb), {}, 1.0, sb, eb, er, !ml[0].second->umi.empty() ? ml[0].second->umi : ml[1].second->umi, !ml[0].second->cb.empty() ? ml[0].second->cb : ml[1].second->cb});
+                    raw_meus.push_back({std::move(comb), {}, w_m, sb, eb, er, cid, ub, ul, false});
                 } else {
-                    raw_meus.push_back({p1, {}, 1.0, ml[0].second->start, ml[0].second->end, ml[0].second->err_rate, ml[0].second->umi, ml[0].second->cb});
-                    raw_meus.push_back({p2, {}, 1.0, ml[1].second->start, ml[1].second->end, ml[1].second->err_rate, ml[1].second->umi, ml[1].second->cb});
+                    raw_meus.push_back({p1, {}, std::get<2>(ml[0]), r0->start, r0->end, r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false});
+                    raw_meus.push_back({p2, {}, std::get<2>(ml[1]), r1->start, r1->end, r1->err_rate, r1->cell_id, r1->umi_bits, r1->umi_len, false});
                 }
             } else {
-                raw_meus.push_back({p1, p2, 1.0, sb, eb, er, !ml[0].second->umi.empty() ? ml[0].second->umi : ml[1].second->umi, !ml[0].second->cb.empty() ? ml[0].second->cb : ml[1].second->cb});
+                raw_meus.push_back({p1, p2, w_m, sb, eb, er, cid, ub, ul, false});
             }
         }
     }
     if (raw_meus.empty()) return {};
 
-    // Smooth, strictly monotone duplicate shrinkage (bulk) OR compatible Hamming-1 UMI consensus-union (UMI-tagged)
     std::vector<RawMeuRec> dedup_meus;
     bool locus_has_umi = false;
     if (use_umi) {
-        for (const auto& m : raw_meus) if (!m.umi.empty()) { locus_has_umi = true; break; }
+        for (const auto& m : raw_meus) if (m.umi_len > 0) { locus_has_umi = true; break; }
     }
     if (locus_has_umi) {
-        // Group by (cb, umi); merge compatible Hamming-1 satellites via local channel-MDL; preserve start_bp & end_bp!
         auto paths_compat = [](const std::vector<int>& a, const std::vector<int>& b) -> bool {
-            if (a.empty() || b.empty()) return true;
-            if (a == b) return true;
-            // Compatible iff one is a contiguous sub-sequence of the other, or their overlap matches node-for-node
+            if (a.empty() || b.empty() || a == b) return true;
             const auto& first = (a.front() <= b.front()) ? a : b;
             const auto& second = (a.front() <= b.front()) ? b : a;
             if (first.back() < second.front()) return true;
             int jp = -1;
             for (size_t i = 0; i < first.size(); ++i) if (first[i] == second.front()) { jp = static_cast<int>(i); break; }
             if (jp < 0) return false;
-            for (size_t i = 0; i + static_cast<size_t>(jp) < first.size() && i < second.size(); ++i) {
+            for (size_t i = 0; i + static_cast<size_t>(jp) < first.size() && i < second.size(); ++i)
                 if (first[static_cast<size_t>(jp) + i] != second[i]) return false;
-            }
             return true;
         };
-        std::map<std::string, std::map<std::string, std::vector<const RawMeuRec*>>> by_cb_umi;
+        std::map<uint32_t, std::map<uint64_t, std::vector<const RawMeuRec*>>> by_cb_umi;
         for (const auto& m : raw_meus) {
-            if (!m.umi.empty()) by_cb_umi[m.cb][m.umi].push_back(&m);
+            if (m.umi_len > 0) by_cb_umi[m.cell_id][m.umi_bits].push_back(&m);
         }
-        for (auto& [cb_str, umi_map] : by_cb_umi) {
-            std::vector<std::string> umis;
+        for (auto& [cid, umi_map] : by_cb_umi) {
+            std::vector<uint64_t> umis;
             umis.reserve(umi_map.size());
             for (const auto& kv : umi_map) umis.push_back(kv.first);
-            std::sort(umis.begin(), umis.end(), [&](const std::string& a, const std::string& b) {
+            std::sort(umis.begin(), umis.end(), [&](uint64_t a, uint64_t b) {
                 if (umi_map[a].size() != umi_map[b].size()) return umi_map[a].size() > umi_map[b].size();
                 return a < b;
             });
-            std::unordered_map<std::string, std::string> parent_of;
-            for (const auto& u : umis) parent_of[u] = u;
-            // Fast 1-mismatch neighbor merge via single-position substitution lookup (O(U * L))
-            std::unordered_map<std::string, size_t> umi_pos;
-            for (size_t idx = 0; idx < umis.size(); ++idx) umi_pos[umis[idx]] = idx;
+            std::unordered_map<uint64_t, uint64_t> parent_of;
+            std::unordered_map<uint64_t, size_t> umi_pos;
+            for (size_t i = 0; i < umis.size(); ++i) { parent_of[umis[i]] = umis[i]; umi_pos[umis[i]] = i; }
+            uint8_t u_len = umi_map[umis[0]][0]->umi_len;
             for (size_t idx = 0; idx < umis.size(); ++idx) {
-                const std::string& u_maj = umis[idx];
+                uint64_t u_maj = umis[idx];
                 if (parent_of[u_maj] != u_maj) continue;
                 const auto& maj_recs = umi_map[u_maj];
                 size_t c_maj = maj_recs.size();
                 if (c_maj < 2) continue;
-                std::string probe = u_maj;
-                static const char bases4[4] = {'A', 'C', 'G', 'T'};
-                for (size_t pos = 0; pos < probe.size(); ++pos) {
-                    char orig = probe[pos];
-                    for (char nb : bases4) {
-                        if (nb == orig) continue;
-                        probe[pos] = nb;
+                for (uint8_t pos = 0; pos < u_len; ++pos) {
+                    uint64_t shift = static_cast<uint64_t>(pos) * 2ULL;
+                    uint64_t orig_b = (u_maj >> shift) & 3ULL;
+                    for (uint64_t nb = 0; nb < 4; ++nb) {
+                        if (nb == orig_b) continue;
+                        uint64_t probe = (u_maj & ~(3ULL << shift)) | (nb << shift);
                         auto it = umi_pos.find(probe);
                         if (it != umi_pos.end() && it->second > idx && parent_of[probe] == probe) {
                             const auto& min_recs = umi_map[probe];
                             size_t c_min = min_recs.size();
                             if (c_min < c_maj && !local_channel_mdl_branch_test(
                                     static_cast<double>(c_min), static_cast<double>(c_maj + c_min),
-                                    0.005 * static_cast<double>(u_maj.size()), 0.05, 4, std::max<int>(static_cast<int>(umis.size()), 1))) {
-                                if (paths_compat(maj_recs[0]->path, min_recs[0]->path)) {
-                                    parent_of[probe] = u_maj;
-                                }
+                                    0.005 * static_cast<double>(u_len), 0.05, 4, std::max<int>(static_cast<int>(umis.size()), 1))) {
+                                if (paths_compat(maj_recs[0]->path, min_recs[0]->path)) parent_of[probe] = u_maj;
                             }
                         }
                     }
-                    probe[pos] = orig;
                 }
             }
-            std::map<std::string, std::vector<const RawMeuRec*>> groups;
-            for (const auto& u : umis) {
-                std::string p = parent_of[u];
-                auto& dst = groups[p];
+            std::map<uint64_t, std::vector<const RawMeuRec*>> groups;
+            for (uint64_t u : umis) {
+                auto& dst = groups[parent_of[u]];
                 const auto& src = umi_map[u];
                 dst.insert(dst.end(), src.begin(), src.end());
             }
             size_t m_obs = groups.size();
-            size_t u_len = umis.empty() ? 10 : umis[0].size();
-            double space = std::pow(4.0, static_cast<double>(std::min<size_t>(u_len, 12)));
+            double space = std::pow(4.0, static_cast<double>(std::min<uint8_t>(u_len, 12)));
             double frac = std::min(0.9999, static_cast<double>(m_obs) / space);
             double w_mol = (frac > 1e-6) ? (-std::log(1.0 - frac) / frac) : 1.0;
             for (const auto& [root_u, grecs] : groups) {
-                // Pick longest representative path in UMI group & preserve exact min(start_bp), max(end_bp)!
                 const RawMeuRec* best = grecs[0];
                 int32_t s_min = grecs[0]->start_bp, e_max = grecs[0]->end_bp;
                 for (const auto* r : grecs) {
@@ -1005,91 +1007,35 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
                     s_min = std::min(s_min, r->start_bp);
                     e_max = std::max(e_max, r->end_bp);
                 }
-                dedup_meus.push_back({best->path, best->mate_path, w_mol, s_min, e_max, best->err_rate, root_u, cb_str, best->is_single_mol_long});
+                dedup_meus.push_back({best->path, best->mate_path, w_mol, s_min, e_max, best->err_rate,
+                                      cid, root_u, u_len, best->is_single_mol_long});
             }
         }
     } else {
-        std::vector<RawMeuRec> pass_m, coord_m;
-        for (auto& m : raw_meus) {
-            if (m.start_bp == 0 && m.end_bp == 0) pass_m.push_back(std::move(m));
-            else coord_m.push_back(std::move(m));
+        using CKey = std::tuple<std::vector<int>, std::vector<int>, int32_t, int32_t, uint32_t>;
+        std::map<CKey, double> c_tot;
+        std::map<CKey, float> c_err;
+        std::map<CKey, bool> c_sml;
+        for (const auto& m : raw_meus) {
+            if (m.start_bp == 0 && m.end_bp == 0) { dedup_meus.push_back(m); continue; }
+            CKey k{m.path, m.mate_path, m.start_bp, m.end_bp, m.cell_id};
+            c_tot[k] += m.weight;
+            if (!c_err.count(k)) c_err[k] = m.err_rate;
+            if (m.is_single_mol_long) c_sml[k] = true;
         }
-        if (coord_m.empty()) {
-            dedup_meus = std::move(pass_m);
-        } else {
-            using CKey = std::tuple<std::vector<int>, std::vector<int>, int32_t, int32_t>;
-            std::map<CKey, double> c_tot;
-            std::map<CKey, float> c_err;
-            std::map<CKey, bool> c_sml;
-            for (const auto& m : coord_m) {
-                CKey k{m.path, m.mate_path, m.start_bp, m.end_bp};
-                c_tot[k] += m.weight;
-                if (!c_err.count(k)) c_err[k] = m.err_rate;
-                if (m.is_single_mol_long) c_sml[k] = true;
-            }
+        if (!c_tot.empty()) {
             std::vector<double> depths;
             depths.reserve(c_tot.size());
             for (const auto& kv : c_tot) depths.push_back(kv.second);
             std::sort(depths.begin(), depths.end());
-            double med_d = depths.empty() ? 1.0 : depths[depths.size() / 2];
+            double med_d = depths[depths.size() / 2];
             double tau = std::max(5.0 * med_d, 10.0);
-            dedup_meus = std::move(pass_m);
-            dedup_meus.reserve(dedup_meus.size() + c_tot.size());
             for (const auto& kv : c_tot) {
                 double c = kv.second;
                 double w_eff = (c <= tau) ? c : (tau + std::log1p(c - tau));
                 dedup_meus.push_back({std::get<0>(kv.first), std::get<1>(kv.first), w_eff,
-                                      std::get<2>(kv.first), std::get<3>(kv.first), c_err[kv.first], "", "", c_sml[kv.first]});
-            }
-        }
-    }
-
-    // 6. Build directed SegmentDAG edges (strictly adjacent exons OR validated splice introns!)
-    std::vector<double> node_w(n_nodes, 0.0), start_hits(n_nodes, 0.0), end_hits(n_nodes, 0.0), thru_in(n_nodes, 0.0), thru_out(n_nodes, 0.0);
-    std::vector<std::vector<int32_t>> st_coords(n_nodes), en_coords(n_nodes);
-    std::map<std::pair<int, int>, double> edge_w;
-
-    for (const auto& m : dedup_meus) {
-        for (int v : m.path) node_w[v] += m.weight;
-        for (size_t i = 0; i + 1 < m.path.size(); ++i) {
-            int u = m.path[i], v = m.path[i + 1];
-            auto [ua, ub] = kept[u];
-            auto [va, vb] = kept[v];
-            bool ok_e = (strand != '-') ? ((ub == va) || valid_introns.count({ub, va})) : ((vb == ua) || valid_introns.count({vb, ua}));
-            if (ok_e) edge_w[{u, v}] += m.weight;
-        }
-        for (int v : m.mate_path) node_w[v] += m.weight;
-        for (size_t i = 0; i + 1 < m.mate_path.size(); ++i) {
-            int u = m.mate_path[i], v = m.mate_path[i + 1];
-            auto [ua, ub] = kept[u];
-            auto [va, vb] = kept[v];
-            bool ok_e = (strand != '-') ? ((ub == va) || valid_introns.count({ub, va})) : ((vb == ua) || valid_introns.count({vb, ua}));
-            if (ok_e) edge_w[{u, v}] += m.weight;
-        }
-        int mf = m.path.front();
-        int ml = m.mate_path.empty() ? m.path.back() : m.mate_path.back();
-        if (m.is_single_mol_long && m.mate_path.empty() && m.path.size() >= 3) {
-            start_hits[mf] += m.weight;
-            end_hits[ml] += m.weight;
-            int reps = std::min(10, std::max(1, static_cast<int>(std::round(m.weight))));
-            for (int r_i = 0; r_i < reps; ++r_i) {
-                st_coords[mf].push_back(strand != '-' ? m.start_bp : m.end_bp);
-                en_coords[ml].push_back(strand != '-' ? m.end_bp : m.start_bp);
-            }
-        }
-        for (size_t i = 1; i < m.path.size(); ++i) thru_in[m.path[i]] += m.weight;
-        for (size_t i = 0; i + 1 < m.path.size(); ++i) thru_out[m.path[i]] += m.weight;
-    }
-
-    // Add valid splice/adjacency edges backed by read support or validated introns
-    for (int u = 0; u < n_nodes; ++u) {
-        auto [ua, ub] = kept[u];
-        for (int v = u + 1; v < n_nodes; ++v) {
-            auto [va, vb] = kept[v];
-            bool is_sp = (strand != '-') ? (valid_introns.count({ub, va}) > 0) : (valid_introns.count({vb, ua}) > 0);
-            if (is_sp && !edge_w.count({u, v})) {
-                double ic = (strand != '-') ? intron_cnts[{ub, va}] : intron_cnts[{vb, ua}];
-                edge_w[{u, v}] = std::max(1.0, ic);
+                                      std::get<2>(kv.first), std::get<3>(kv.first), c_err[kv.first],
+                                      std::get<4>(kv.first), 0ULL, 0, c_sml[kv.first]});
             }
         }
     }
@@ -1097,19 +1043,69 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
     SegmentDAG dag;
     dag.n_nodes = n_nodes;
     dag.lengths.resize(n_nodes);
+    dag.edges.resize(n_nodes);
+    dag.in_edges.resize(n_nodes);
+    dag.is_start.assign(n_nodes, 0);
+    dag.is_end.assign(n_nodes, 0);
     double sum_len = 0.0;
     for (int i = 0; i < n_nodes; ++i) {
         dag.lengths[i] = static_cast<double>(std::max(1, kept[i].second - kept[i].first));
         sum_len += dag.lengths[i];
     }
-    dag.edges.assign(n_nodes, {});
-    dag.in_edges.assign(n_nodes, {});
-    std::set<std::pair<int, int>> edges_set;
+
+    std::vector<double> node_w(n_nodes, 0.0), start_hits(n_nodes, 0.0), end_hits(n_nodes, 0.0), thru_in(n_nodes, 0.0), thru_out(n_nodes, 0.0);
+    std::vector<std::vector<int32_t>> st_coords(n_nodes), en_coords(n_nodes);
+    std::map<std::pair<int, int>, double> edge_w;
+
+    for (const auto& m : dedup_meus) {
+        for (int v : m.path) node_w[v] += m.weight;
+        for (size_t i = 0; i + 1 < m.path.size(); ++i)
+            if (m.path[i] < m.path[i + 1]) edge_w[{m.path[i], m.path[i + 1]}] += m.weight;
+        for (int v : m.mate_path) node_w[v] += m.weight;
+        for (size_t i = 0; i + 1 < m.mate_path.size(); ++i)
+            if (m.mate_path[i] < m.mate_path[i + 1]) edge_w[{m.mate_path[i], m.mate_path[i + 1]}] += m.weight;
+        int mf = m.path.front();
+        int ml = m.mate_path.empty() ? m.path.back() : m.mate_path.back();
+        for (int v : m.path) { if (v > mf) thru_in[v] += m.weight; if (v < ml) thru_out[v] += m.weight; }
+        for (int v : m.mate_path) { if (v > mf) thru_in[v] += m.weight; if (v < ml) thru_out[v] += m.weight; }
+        if (m.is_single_mol_long && m.mate_path.empty() && m.path.size() >= 3) {
+            start_hits[mf] += m.weight;
+            end_hits[ml] += m.weight;
+            int32_t c5 = (strand != '-') ? m.start_bp : m.end_bp;
+            int32_t c3 = (strand != '-') ? m.end_bp : m.start_bp;
+            int reps = std::min(10, std::max(1, static_cast<int>(std::round(m.weight))));
+            for (int ri = 0; ri < reps; ++ri) { st_coords[mf].push_back(c5); en_coords[ml].push_back(c3); }
+        }
+    }
+
+    std::unordered_map<int32_t, std::vector<int>> nodes_ending_at, nodes_starting_at;
+    nodes_ending_at.reserve(static_cast<size_t>(n_nodes) * 2);
+    nodes_starting_at.reserve(static_cast<size_t>(n_nodes) * 2);
+    for (int i = 0; i < n_nodes; ++i) {
+        nodes_ending_at[kept[i].second].push_back(i);
+        nodes_starting_at[kept[i].first].push_back(i);
+    }
+    for (const auto& iv : valid_introns) {
+        double ic = intron_cnts.count(iv) ? intron_cnts.at(iv) : 1.0;
+        auto it_d = nodes_ending_at.find(iv.first);
+        auto it_a = nodes_starting_at.find(iv.second);
+        if (it_d != nodes_ending_at.end() && it_a != nodes_starting_at.end()) {
+            for (int nu : it_d->second) {
+                for (int nv : it_a->second) {
+                    int a = (strand != '-') ? nu : nv;
+                    int b = (strand != '-') ? nv : nu;
+                    if (a < b && !edge_w.count({a, b})) edge_w[{a, b}] = std::max(1.0, ic);
+                }
+            }
+        }
+    }
+
+    std::set<std::pair<int, int>> edge_set;
     for (const auto& kv : edge_w) {
         if (kv.second > 0.0 && kv.first.first < kv.first.second) {
+            edge_set.insert(kv.first);
             dag.edges[kv.first.first].push_back(kv.first.second);
             dag.in_edges[kv.first.second].push_back(kv.first.first);
-            edges_set.insert(kv.first);
         }
     }
     for (int i = 0; i < n_nodes; ++i) {
@@ -1117,77 +1113,68 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         std::sort(dag.in_edges[i].begin(), dag.in_edges[i].end());
     }
 
-    // Unique-bridge paired-end mate closure + MEU validation
-    auto unique_bridge = [&](int a, int b) -> std::pair<bool, std::vector<int>> {
-        if (edges_set.count({a, b})) return {true, {}};
-        std::vector<std::vector<int>> found;
-        std::vector<std::pair<int, std::vector<int>>> st = {{a, {}}};
-        while (!st.empty() && found.size() <= 1) {
-            auto [u, mid] = std::move(st.back()); st.pop_back();
-            if (mid.size() >= 4) continue;
-            for (int v : dag.edges[u]) {
-                if (v > b) continue;
-                if (v == b) { found.push_back(mid); if (found.size() > 1) break; }
-                else {
-                    auto nm = mid; nm.push_back(v);
-                    st.push_back({v, std::move(nm)});
-                }
-            }
-        }
-        if (found.size() == 1) return {true, std::move(found[0])};
-        return {false, {}};
-    };
-
-    std::vector<MEU> valid_meus;
+    std::map<std::pair<int, int>, std::vector<int>> bridge_cache;
+    std::vector<RawMeuRec> valid_meus;
     valid_meus.reserve(dedup_meus.size());
-    for (const auto& m : dedup_meus) {
-        bool ok = true;
-        for (size_t i = 0; i + 1 < m.path.size(); ++i) if (!edges_set.count({m.path[i], m.path[i + 1]})) { ok = false; break; }
-        if (ok) for (size_t i = 0; i + 1 < m.mate_path.size(); ++i) if (!edges_set.count({m.mate_path[i], m.mate_path[i + 1]})) { ok = false; break; }
-        if (!ok) continue;
-        if (!m.mate_path.empty() && m.path.back() < m.mate_path.front()) {
-            auto [has_ub, br] = unique_bridge(m.path.back(), m.mate_path.front());
-            if (has_ub) {
-                std::vector<int> full = m.path;
-                full.insert(full.end(), br.begin(), br.end());
-                full.insert(full.end(), m.mate_path.begin(), m.mate_path.end());
-                valid_meus.push_back({std::move(full), {}, m.weight});
-                continue;
+    for (auto& m : dedup_meus) {
+        auto ok_chain = [&](const std::vector<int>& p) -> bool {
+            for (size_t i = 0; i + 1 < p.size(); ++i) if (!edge_set.count({p[i], p[i + 1]})) return false;
+            return true;
+        };
+        if (!ok_chain(m.path)) continue;
+        if (!m.mate_path.empty() && !ok_chain(m.mate_path)) m.mate_path.clear();
+        if (!m.mate_path.empty()) {
+            int u = m.path.back(), v = m.mate_path.front();
+            auto bit = bridge_cache.find({u, v});
+            if (bit == bridge_cache.end()) {
+                std::vector<std::vector<int>> found;
+                std::vector<int> cur = {u};
+                auto dfs = [&](auto& self, int x, int depth_d) -> void {
+                    if (found.size() > 1 || depth_d > 5) return;
+                    for (int nx : dag.edges[x]) {
+                        if (nx == v) { cur.push_back(v); found.push_back(cur); cur.pop_back(); }
+                        else if (nx < v && depth_d < 5) { cur.push_back(nx); self(self, nx, depth_d + 1); cur.pop_back(); }
+                    }
+                };
+                dfs(dfs, u, 0);
+                bit = bridge_cache.emplace(std::make_pair(u, v), (found.size() == 1) ? found[0] : std::vector<int>{}).first;
+            }
+            if (!bit->second.empty()) {
+                std::vector<int> bridged = m.path;
+                bridged.insert(bridged.end(), bit->second.begin() + 1, bit->second.end() - 1);
+                bridged.insert(bridged.end(), m.mate_path.begin(), m.mate_path.end());
+                m.path = std::move(bridged);
+                m.mate_path.clear();
             }
         }
-        valid_meus.push_back({m.path, m.mate_path, m.weight});
+        valid_meus.push_back(std::move(m));
     }
     if (valid_meus.empty()) return {};
 
-    // Start & end nodes (+ long-read internal alt-TSS/TES)
-    dag.is_start.assign(n_nodes, 0);
-    dag.is_end.assign(n_nodes, 0);
     for (int u = 0; u < n_nodes; ++u) {
         if (dag.in_edges[u].empty()) dag.is_start[u] = 1;
         if (dag.edges[u].empty()) dag.is_end[u] = 1;
     }
-    auto is_sharp = [&](std::vector<int32_t>& cs, double ex_len) -> bool {
-        if (cs.size() < 5u || ex_len < 40.0) return false;
+
+    auto is_sharp = [](std::vector<int32_t>& cs, double ex_len) -> bool {
+        if (cs.size() < 5 || ex_len < 40.0) return false;
         std::sort(cs.begin(), cs.end());
-        double med = static_cast<double>(cs[cs.size() / 2]);
-        int hits = 0;
-        for (int32_t x : cs) if (std::abs(static_cast<double>(x) - med) <= 15.0) ++hits;
-        double frac = static_cast<double>(hits) / static_cast<double>(cs.size());
-        double uexp = std::min(1.0, 30.0 / std::max(ex_len, 1.0));
-        return (frac >= std::max(0.45, 2.0 * uexp));
+        size_t best = 0, l = 0;
+        for (size_t r = 0; r < cs.size(); ++r) {
+            while (cs[r] - cs[l] > 30) ++l;
+            if (r - l + 1 > best) best = r - l + 1;
+        }
+        double frac = static_cast<double>(best) / static_cast<double>(cs.size());
+        double unif = std::min(1.0, 30.0 / std::max(ex_len, 30.0));
+        return frac >= std::max(0.45, 2.0 * unif);
     };
-    // Compute exact incoming/outgoing observed edge flow per node & empirical locus coverage decay rates (gamma_3p / gamma_5p)
+
     std::vector<double> fin_w(n_nodes, 0.0), fout_w(n_nodes, 0.0);
-    for (const auto& kv : edge_w) {
-        fin_w[kv.first.second] += kv.second;
-        fout_w[kv.first.first] += kv.second;
-    }
-    // Leave-one-out empirical per-base coverage decay estimator (never contaminated by node u's own alt-TSS/TES step!)
+    for (const auto& kv : edge_w) { fin_w[kv.first.second] += kv.second; fout_w[kv.first.first] += kv.second; }
     std::vector<std::pair<int, double>> lr_nodes;
     for (int u = 0; u < n_nodes; ++u) {
-        if (!dag.in_edges[u].empty() && !dag.edges[u].empty() && fin_w[u] >= 2.0 && fout_w[u] >= 2.0 && dag.lengths[u] >= 20.0) {
+        if (!dag.in_edges[u].empty() && !dag.edges[u].empty() && fin_w[u] >= 2.0 && fout_w[u] >= 2.0 && dag.lengths[u] >= 20.0)
             lr_nodes.push_back({u, std::log(fout_w[u] / fin_w[u]) / dag.lengths[u]});
-        }
     }
     auto loo_median_decay = [&](int excl_u, double sign) -> double {
         std::vector<double> vals;
@@ -1224,47 +1211,77 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         }
     }
 
-    // Exact mixture mean read error rate -> junction-level eps_hat (calibrated for short, long, and hybrid mixtures!)
     double sum_e = 0.0;
     for (const auto& cf : clean_reads) sum_e += static_cast<double>(cf.r->err_rate);
     double mean_e = clean_reads.empty() ? 0.005 : (sum_e / static_cast<double>(clean_reads.size()));
     dag.node_counts = node_w;
-    dag.n_loci_genome = n_loci_total;
+    dag.n_loci_genome = std::max(cal.n_loci_est, 1);
     dag.locus_len_bp = std::max(sum_len, 100.0);
-    dag.bg_density_per_bp = bg_density_per_bp;
+
+    // Single continuous local flanking background law: max(median(left 10 kb bins), median(right 10 kb bins)) / 1000
+    {
+        double bg_loc = cal.bg_density_per_bp;
+        auto itb = cal.bins_by_chrom.find(chrom);
+        if (itb != cal.bins_by_chrom.end() && !kept.empty()) {
+            const auto& bv = itb->second;
+            int32_t ls = kept.front().first, le = kept.front().second;
+            for (const auto& kk : kept) { ls = std::min(ls, kk.first); le = std::max(le, kk.second); }
+            long b0 = ls / 1000, b1 = (std::max(le, ls + 1) - 1) / 1000, nbv = static_cast<long>(bv.size());
+            auto med_of = [&](long lo, long hi) -> double {
+                std::vector<uint32_t> v;
+                for (long b = std::max(0L, lo); b < std::min(nbv, hi); ++b) v.push_back(bv[static_cast<size_t>(b)]);
+                if (v.empty()) return -1.0;
+                std::sort(v.begin(), v.end());
+                size_t m = v.size();
+                return (m % 2 == 1) ? static_cast<double>(v[m / 2]) : 0.5 * (static_cast<double>(v[m / 2 - 1]) + static_cast<double>(v[m / 2]));
+            };
+            double ml = med_of(b0 - 10, b0), mr = med_of(b1 + 1, b1 + 11);
+            if (ml >= 0.0 || mr >= 0.0) bg_loc = std::max(std::max(ml, mr), 0.0) / 1000.0 + 1e-9;
+        }
+        dag.bg_density_per_bp = bg_loc;
+    }
+
     dag.eps_hat = std::max(0.001, mean_e * mean_e);
     dag.phi_disp = phi_disp;
     dag.alpha_fwer = 0.01;
+    dag.med_read_len_bp = cal.med_read_len_bp;
 
-    // Lossless MEU class aggregation before core solver (shrinks 100K-read loci to ~500 unique classes!)
-    std::map<std::pair<std::vector<int>, std::vector<int>>, double> agg_m;
-    for (const auto& m : valid_meus) agg_m[{m.path, m.mate_path}] += m.weight;
+    using AggKey = std::tuple<std::vector<int>, std::vector<int>, uint32_t>;
+    std::map<AggKey, double> agg_m;
+    for (const auto& m : valid_meus) agg_m[{m.path, m.mate_path, m.cell_id}] += m.weight;
     std::vector<MEU> compact_meus;
     compact_meus.reserve(agg_m.size());
-    for (const auto& kv : agg_m) compact_meus.push_back({kv.first.first, kv.first.second, kv.second});
+    for (const auto& kv : agg_m) {
+        compact_meus.push_back({std::get<0>(kv.first), std::get<1>(kv.first), kv.second, std::get<2>(kv.first)});
+    }
 
-    // 7. Invoke the EXACT SAME unified WEFT core solver!
     auto sol = solve_locus_internal(dag, compact_meus);
     if (sol.paths.empty()) return {};
 
-    // Convert paths -> merged biological exons + deduplicate identical intron chains
     struct CandTx {
-        std::vector<std::pair<int32_t, int32_t>> ic, ex;
+        std::vector<std::pair<int32_t, int32_t>> ex;
+        std::vector<std::pair<int32_t, int32_t>> ic;
         double abund;
+        std::unordered_map<uint32_t, double> c_abund;
     };
     std::vector<CandTx> cands;
     for (size_t i = 0; i < sol.paths.size(); ++i) {
-        std::vector<std::pair<int32_t, int32_t>> raw_ex;
-        for (int v : sol.paths[i]) raw_ex.push_back(kept[v]);
-        std::sort(raw_ex.begin(), raw_ex.end());
-        std::vector<std::pair<int32_t, int32_t>> m_ex;
-        for (auto [a, b] : raw_ex) {
-            if (!m_ex.empty() && m_ex.back().second == a) m_ex.back().second = b;
-            else m_ex.push_back({a, b});
+        double ab = sol.abundances[i];
+        if (ab <= 0.0) continue;
+        std::vector<std::pair<int32_t, int32_t>> exs;
+        exs.reserve(sol.paths[i].size());
+        for (int u : sol.paths[i]) exs.push_back(kept[u]);
+        std::sort(exs.begin(), exs.end());
+        std::vector<std::pair<int32_t, int32_t>> merged_ex;
+        for (auto [a, b] : exs) {
+            if (!merged_ex.empty() && a <= merged_ex.back().second)
+                merged_ex.back().second = std::max(merged_ex.back().second, b);
+            else merged_ex.push_back({a, b});
         }
         std::vector<std::pair<int32_t, int32_t>> ic;
-        for (size_t k = 0; k + 1 < m_ex.size(); ++k) ic.push_back({m_ex[k].second, m_ex[k + 1].first});
-        cands.push_back({std::move(ic), std::move(m_ex), sol.abundances[i]});
+        for (size_t j = 0; j + 1 < merged_ex.size(); ++j) ic.push_back({merged_ex[j].second, merged_ex[j + 1].first});
+        std::unordered_map<uint32_t, double> ca = (i < sol.cell_abundances.size()) ? sol.cell_abundances[i] : std::unordered_map<uint32_t, double>{};
+        cands.push_back({std::move(merged_ex), std::move(ic), ab, std::move(ca)});
     }
     std::sort(cands.begin(), cands.end(), [](const CandTx& a, const CandTx& b) {
         if (a.ic.size() != b.ic.size()) return a.ic.size() > b.ic.size();
@@ -1279,6 +1296,7 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
             auto it = chain_idx.find(c.ic);
             if (it != chain_idx.end()) {
                 out[it->second].abundance += c.abund;
+                for (const auto& kv : c.c_abund) out[it->second].cell_counts[kv.first] += kv.second;
                 continue;
             }
             chain_idx[c.ic] = out.size();
@@ -1294,123 +1312,529 @@ static std::vector<RefAssembledTx> assemble_locus_ref_cpp(
         tx.delta_mdl = sol.delta_mdl;
         tx.phasing_certified = sol.unphased_bridges.empty();
         tx.n_unphased = static_cast<int>(sol.unphased_bridges.size());
+        tx.cross_cell_phased = sol.cross_cell_phased;
+        tx.cell_counts = std::move(c.c_abund);
         out.push_back(std::move(tx));
     }
     return out;
 }
 
-// End-to-end native C++20/OpenMP reference-guided BAM assembly pipeline!
+static std::vector<RefAssembledTx> process_raw_bundle_cpp(
+    const std::string& chrom,
+    char strand,
+    int base_locus_idx,
+    const std::vector<const BamReadRec*>& reads,
+    const std::string* chrom_seq,
+    const LibraryCalibration& cal,
+    const GuideAnnotation& guide,
+    bool use_umi
+) {
+    if (reads.size() < 2) return {};
+    double phi_disp = use_umi ? 0.0 : cal.phi_lib;
+
+    std::map<std::pair<int32_t, int32_t>, int> raw_cnt;
+    std::map<std::pair<int32_t, int32_t>, double> raw_err;
+    for (const auto* r : reads) {
+        for (const auto& iv : r->introns) { raw_cnt[iv] += 1; raw_err[iv] += r->err_rate; }
+    }
+
+    std::unordered_map<std::string, double> motif_cnts = cal.global_motif_cnts;
+    double tot_m = cal.global_motif_tot;
+    std::string m_tmp;
+    if (chrom_seq && tot_m < 50.0 && !raw_cnt.empty()) {
+        for (const auto& kv : raw_cnt) {
+            if (kv.second >= 2 && get_dinuc_motif_code(chrom_seq, kv.first.first, kv.first.second, strand, m_tmp)) {
+                motif_cnts[m_tmp] += kv.second;
+                tot_m += kv.second;
+            }
+        }
+    }
+    std::unordered_set<std::string> canon_motifs;
+    if (!cal.global_canon_motifs.empty()) canon_motifs = cal.global_canon_motifs;
+    else if (tot_m > 0.0) {
+        for (const auto& kv : motif_cnts) if (kv.second >= 0.01 * tot_m) canon_motifs.insert(kv.first);
+    }
+    auto is_canon = [&](int32_t s, int32_t e) -> bool {
+        if (!chrom_seq || canon_motifs.empty()) return true;
+        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return false;
+        return canon_motifs.count(m_tmp) > 0;
+    };
+    auto log_motif_prior = [&](int32_t s, int32_t e) -> double {
+        if (!chrom_seq) return 0.0;
+        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return -5.5;
+        double c = motif_cnts.count(m_tmp) ? motif_cnts[m_tmp] : 0.0;
+        // Library-wide empirical motif spectrum with Jeffreys +0.5 prior (+20/+2 fallback when <20 library junctions)
+        if (tot_m < 20.0) {
+            if (m_tmp == "GTAG") c += 20.0;
+            else if (m_tmp == "GCAG" || m_tmp == "ATAC") c += 2.0;
+            return std::log((c + 0.5) / (tot_m + 22.0 + 128.0));
+        }
+        return std::log((c + 0.5) / (tot_m + 128.0));
+    };
+
+    std::vector<std::pair<int32_t, int32_t>> sorted_raw;
+    sorted_raw.reserve(raw_cnt.size());
+    for (const auto& kv : raw_cnt) sorted_raw.push_back(kv.first);
+    std::sort(sorted_raw.begin(), sorted_raw.end(), [&](const auto& a, const auto& b) {
+        if (raw_cnt[a] != raw_cnt[b]) return raw_cnt[a] > raw_cnt[b];
+        return a < b;
+    });
+
+    struct IvCluster { int32_t as_, ae_; int rad; std::vector<std::pair<int32_t, int32_t>> members; };
+    std::vector<IvCluster> clusters;
+    std::unordered_map<int32_t, std::vector<int>> anchor_buckets;
+
+    for (const auto& iv : sorted_raw) {
+        int32_t s = iv.first, e = iv.second;
+        double meps = raw_err[iv] / std::max(raw_cnt[iv], 1);
+        bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : false;
+        int rad = (meps < 0.015 && ic) ? 0 : std::max(1, std::min(8, static_cast<int>(std::ceil(2.5 * std::sqrt(meps * 25.0)))));
+        int best_cid = -1, best_d = 1000000;
+        if (rad > 0) {
+            int32_t b0 = s / 32;
+            for (int32_t b = b0 - 1; b <= b0 + 1; ++b) {
+                auto bit = anchor_buckets.find(b);
+                if (bit == anchor_buckets.end()) continue;
+                for (int cid : bit->second) {
+                    const auto& cl = clusters[cid];
+                    if (ic && raw_cnt[iv] >= 2 && is_canon(cl.as_, cl.ae_) && (s != cl.as_ || e != cl.ae_)) {
+                        int anchor_c = raw_cnt[cl.members[0]];
+                        if (local_channel_mdl_branch_test(static_cast<double>(raw_cnt[iv]),
+                                                          static_cast<double>(anchor_c + raw_cnt[iv]),
+                                                          std::max(meps, 0.002), std::max(phi_disp, 0.05), 2,
+                                                          std::max<int>(static_cast<int>(sorted_raw.size()), 1))) {
+                            continue;
+                        }
+                    }
+                    int reff = std::max(rad, cl.rad);
+                    int ds = std::abs(s - cl.as_), de = std::abs(e - cl.ae_);
+                    if (ds <= reff && de <= reff && ds + de < best_d) { best_d = ds + de; best_cid = cid; }
+                }
+            }
+        }
+        if (best_cid >= 0) clusters[best_cid].members.push_back(iv);
+        else {
+            int cid = static_cast<int>(clusters.size());
+            clusters.push_back({s, e, rad, {iv}});
+            anchor_buckets[s / 32].push_back(cid);
+        }
+    }
+
+    std::map<std::pair<int32_t, int32_t>, std::pair<int32_t, int32_t>> raw_to_snapped;
+    std::map<std::pair<int32_t, int32_t>, double> intron_cnts, intron_meps;
+    for (const auto& cl : clusters) {
+        int tot_c = 0; double err_s = 0.0;
+        for (const auto& m : cl.members) { tot_c += raw_cnt[m]; err_s += raw_err[m]; }
+        double meps = err_s / std::max(tot_c, 1);
+        std::set<std::pair<int32_t, int32_t>> cands(cl.members.begin(), cl.members.end());
+        if (chrom_seq && meps >= 0.02) {
+            int lim = std::min(cl.rad, 4);
+            for (int ds = -lim; ds <= lim; ++ds) {
+                for (int de = -lim; de <= lim; ++de) {
+                    if (std::abs(ds) + std::abs(de) <= std::min(cl.rad, 5) && (cl.ae_ + de) - (cl.as_ + ds) >= 20)
+                        cands.insert({cl.as_ + ds, cl.ae_ + de});
+                }
+            }
+        }
+        std::pair<int32_t, int32_t> best_c = cl.members[0];
+        double best_sc = -1e18;
+        for (const auto& c : cands) {
+            double ll = 0.0;
+            for (const auto& iv_m : cl.members) {
+                double dm = std::abs(iv_m.first - c.first) + std::abs(iv_m.second - c.second);
+                double em = raw_err[iv_m] / std::max(raw_cnt[iv_m], 1);
+                double sig = std::max(0.3, 2.0 * std::sqrt(std::max(em, 0.002) * 25.0));
+                ll -= raw_cnt[iv_m] * (dm / sig);
+            }
+            double sc = ll + log_motif_prior(c.first, c.second);
+            if (guide.has_intron(chrom, strand, c.first, c.second)) sc += 3.0;
+            if (sc > best_sc) { best_sc = sc; best_c = c; }
+        }
+        for (const auto& iv_m : cl.members) raw_to_snapped[iv_m] = best_c;
+        intron_cnts[best_c] += static_cast<double>(tot_c);
+        intron_meps[best_c] = meps;
+    }
+
+    std::set<std::pair<int32_t, int32_t>> valid_introns;
+    if (!intron_cnts.empty()) {
+        std::vector<int32_t> all_donors, all_accs;
+        std::unordered_map<int32_t, double> donor_d, acc_d;
+        double max_iv_cnt = 0.0;
+        for (const auto& kv : intron_cnts) {
+            donor_d[kv.first.first] += kv.second;
+            acc_d[kv.first.second] += kv.second;
+            all_donors.push_back(kv.first.first);
+            all_accs.push_back(kv.first.second);
+            max_iv_cnt = std::max(max_iv_cnt, kv.second);
+        }
+        std::sort(all_donors.begin(), all_donors.end());
+        all_donors.erase(std::unique(all_donors.begin(), all_donors.end()), all_donors.end());
+        std::sort(all_accs.begin(), all_accs.end());
+        all_accs.erase(std::unique(all_accs.begin(), all_accs.end()), all_accs.end());
+
+        for (const auto* r : reads) {
+            for (const auto& bk : r->exons) {
+                if (bk.second - bk.first < 10) continue;
+                auto i0 = std::lower_bound(all_donors.begin(), all_donors.end(), bk.first + 5);
+                auto i1 = std::upper_bound(all_donors.begin(), all_donors.end(), bk.second - 5);
+                for (auto it = i0; it < i1; ++it) donor_d[*it] += 1.0;
+                auto j0 = std::lower_bound(all_accs.begin(), all_accs.end(), bk.first + 5);
+                auto j1 = std::upper_bound(all_accs.begin(), all_accs.end(), bk.second - 5);
+                for (auto it = j0; it < j1; ++it) acc_d[*it] += 1.0;
+            }
+        }
+
+        int n_iv_tests = std::max<int>(static_cast<int>(intron_cnts.size()), 1);
+        for (const auto& kv : intron_cnts) {
+            int32_t s = kv.first.first, e = kv.first.second;
+            double cnt = kv.second;
+            bool in_guide = guide.has_intron(chrom, strand, s, e);
+            if (cnt < 2.0 && !in_guide) continue;
+            if (in_guide && cnt >= 1.0) { valid_introns.insert(kv.first); continue; }
+            double pd = std::max({donor_d[s], acc_d[e], cnt});
+            double meps = intron_meps[kv.first];
+            bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : true;
+            double eps_j = std::max(0.001, meps * meps) * (ic ? 1.0 : 5.0);
+            double eff_p = ic ? pd : std::max(pd, 0.25 * max_iv_cnt);
+            if (local_channel_mdl_branch_test(cnt, eff_p, std::min(0.25, eps_j),
+                                              std::max(phi_disp, 0.05), ic ? 3 : 16, n_iv_tests)) {
+                valid_introns.insert(kv.first);
+            }
+        }
+    }
+
+    // Re-partition reads into exact post-validation connected components
+    struct FragSpan { int32_t s, e; const BamReadRec* r; };
+    std::vector<FragSpan> fspans;
+    fspans.reserve(reads.size());
+    for (const auto* r : reads) {
+        if (r->introns.empty()) { fspans.push_back({r->start, r->end, r}); continue; }
+        int32_t cur_s = r->exons[0].first, cur_e = r->exons[0].second;
+        for (size_t i = 0; i < r->introns.size() && i + 1 < r->exons.size(); ++i) {
+            auto it_s = raw_to_snapped.find(r->introns[i]);
+            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : r->introns[i];
+            if (valid_introns.count(sn)) {
+                cur_e = std::max(cur_e, r->exons[i + 1].second);
+            } else {
+                fspans.push_back({cur_s, cur_e, r});
+                cur_s = r->exons[i + 1].first;
+                cur_e = r->exons[i + 1].second;
+            }
+        }
+        fspans.push_back({cur_s, cur_e, r});
+    }
+    {
+        std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> mate_span;
+        for (const auto& fs : fspans) {
+            if (((fs.r->flag & 0x1u) != 0) && !(fs.r->flag & 0x8u) && fs.r->qname_hash != 0) {
+                auto it = mate_span.find(fs.r->qname_hash);
+                if (it == mate_span.end()) mate_span[fs.r->qname_hash] = {fs.s, fs.e};
+                else {
+                    int32_t ns = std::min(it->second.first, fs.s), ne = std::max(it->second.second, fs.e);
+                    if (ne - ns <= 25000) it->second = {ns, ne};
+                }
+            }
+        }
+        for (auto& fs : fspans) {
+            if (((fs.r->flag & 0x1u) != 0) && !(fs.r->flag & 0x8u) && fs.r->qname_hash != 0) {
+                auto it = mate_span.find(fs.r->qname_hash);
+                if (it != mate_span.end() && it->second.second - it->second.first <= 25000 &&
+                    fs.s >= it->second.first && fs.e <= it->second.second) {
+                    fs.s = it->second.first; fs.e = it->second.second;
+                }
+            }
+        }
+        std::sort(fspans.begin(), fspans.end(), [](const FragSpan& a, const FragSpan& b) { return a.s < b.s; });
+    }
+
+    std::vector<std::vector<const BamReadRec*>> comps;
+    if (!fspans.empty()) {
+        std::vector<const BamReadRec*> cur_r;
+        std::unordered_set<const BamReadRec*> cur_seen;
+        int32_t ce = fspans[0].e;
+        cur_r.push_back(fspans[0].r);
+        cur_seen.insert(fspans[0].r);
+        for (size_t i = 1; i < fspans.size(); ++i) {
+            if (fspans[i].s <= ce + 50) {
+                if (cur_seen.insert(fspans[i].r).second) cur_r.push_back(fspans[i].r);
+                ce = std::max(ce, fspans[i].e);
+            } else {
+                comps.push_back(std::move(cur_r));
+                cur_r.clear(); cur_seen.clear();
+                cur_r.push_back(fspans[i].r);
+                cur_seen.insert(fspans[i].r);
+                ce = fspans[i].e;
+            }
+        }
+        comps.push_back(std::move(cur_r));
+    }
+
+    if (comps.size() <= 1) {
+        return assemble_component_ref_cpp(chrom, strand, base_locus_idx, reads, chrom_seq, cal, guide, use_umi, valid_introns, raw_to_snapped, intron_cnts);
+    }
+
+    std::vector<RefAssembledTx> all_out;
+    for (size_t ci = 0; ci < comps.size(); ++ci) {
+        auto sub_txs = assemble_component_ref_cpp(chrom, strand, base_locus_idx, comps[ci], chrom_seq, cal, guide, use_umi, valid_introns, raw_to_snapped, intron_cnts);
+        for (auto& stx : sub_txs) { stx.gene_id += "c" + std::to_string(ci + 1); }
+        for (auto& t : sub_txs) all_out.push_back(std::move(t));
+    }
+    return all_out;
+}
+
+// End-to-end streaming C++20/OpenMP reference-guided pipeline
 static int run_ref_bam_pipeline(
     const std::vector<std::string>& bam_paths,
     const std::string& out_gtf,
     const std::string& ref_fasta,
     const std::string& out_fasta,
-    int stranded_mode, // 0=auto, 1=forward, 2=reverse, 3=unstranded
+    int stranded_mode,
     int threads,
     int use_umi,
     const std::string& umi_tag,
     const std::string& cb_tag,
+    const std::string& guide_gtf,
+    const std::string& out_cell_matrix,
     int* out_n_tx
 ) {
 #ifdef _OPENMP
     if (threads > 0) omp_set_num_threads(threads);
 #endif
-    std::unordered_map<std::string, std::string> fasta_seqs;
-    if (!ref_fasta.empty() && !load_fasta_map(ref_fasta, fasta_seqs)) return -2;
+    FaiFastaReader fai;
+    if (!ref_fasta.empty() && !fai.open(ref_fasta)) return -2;
+
+    GuideAnnotation guide;
+    if (!guide_gtf.empty() && !guide.load_gtf(guide_gtf)) return -2;
 
     std::vector<std::string> ref_names;
     std::vector<int32_t> ref_lens;
     std::unordered_map<std::string, int32_t> ref_map;
-    std::vector<BamReadRec> all_reads;
-    for (const auto& bp : bam_paths) {
-        int rc = read_bam_bgzf(bp, ref_names, ref_lens, ref_map, fasta_seqs, all_reads, umi_tag, cb_tag);
-        if (rc != 0) return rc;
-    }
+    std::vector<std::vector<int32_t>> bam_l2g(bam_paths.size());
 
-    // 1. Auto-detect library strandedness (0=auto, 1=forward, 2=reverse, 3=unstranded)
-    int se_mode = 3, pe_mode = 3;
-    if (stranded_mode == 1) { se_mode = pe_mode = 1; }
-    else if (stranded_mode == 2) { se_mode = pe_mode = 2; }
-    else if (stranded_mode == 3) { se_mode = pe_mode = 3; }
-    else {
-        int se_f = 0, se_r = 0, pe_f = 0, pe_r = 0;
-        for (const auto& r : all_reads) {
-            if (r.strand != '+' && r.strand != '-') continue;
-            bool is_p = ((r.flag & 0x1u) != 0) && ((r.flag & 0x8u) == 0);
-            bool is_rev = (r.flag & 0x10u) != 0;
-            bool is_r1 = (r.flag & 0x40u) != 0;
-            char rd = is_rev ? '-' : '+';
-            if (!is_p) {
-                if (r.strand == rd) ++se_f; else ++se_r;
+    // Pass 1: O(1)-RAM streaming library calibration + coordinate-sorted check
+    LibraryCalibration cal;
+    uint64_t se_f = 0, se_r = 0, pe_f = 0, pe_r = 0;
+    uint64_t total_reads_p1 = 0, total_unspliced_p1 = 0;
+    std::vector<int32_t> len_res;
+    len_res.reserve(16384);
+    uint64_t rng_p1 = 0x9e3779b97f4a7c15ULL;
+    uint64_t est_loci_cnt = 0;
+    bool any_bam_unsorted = false;
+
+    std::unordered_map<int32_t, std::map<std::pair<int32_t, int32_t>, int>> sampled_juncs;
+    size_t total_sampled_juncs = 0;
+
+    for (size_t bi = 0; bi < bam_paths.size(); ++bi) {
+        StreamingBamReader sr;
+        int rc = 0;
+        if (!sr.open(bam_paths[bi], rc)) return rc;
+        bam_l2g[bi].resize(sr.ref_names.size(), -1);
+        for (size_t i = 0; i < sr.ref_names.size(); ++i) {
+            auto it = ref_map.find(sr.ref_names[i]);
+            int32_t gid = -1;
+            if (it == ref_map.end()) {
+                gid = static_cast<int32_t>(ref_names.size());
+                ref_map[sr.ref_names[i]] = gid;
+                ref_names.push_back(sr.ref_names[i]);
+                ref_lens.push_back(sr.ref_lens[i]);
             } else {
-                bool f_match = is_r1 ? (r.strand == rd) : (r.strand != rd);
-                if (f_match) ++pe_f; else ++pe_r;
+                gid = it->second;
+            }
+            bam_l2g[bi][i] = gid;
+        }
+
+        BamReadRec rec;
+        int32_t prev_cid = -1, prev_start = -1, cur_bundle_e = -1;
+        int32_t active_bin_cid = -1;
+        std::vector<uint32_t> chrom_bins;
+        std::string active_fa_chrom, active_fa_seq;
+
+        auto flush_chrom_bins = [&]() {
+            if (active_bin_cid < 0 || chrom_bins.empty()) return;
+            auto& dstb = cal.bins_by_chrom[ref_names[active_bin_cid]];
+            if (dstb.size() < chrom_bins.size()) dstb.resize(chrom_bins.size(), 0u);
+            for (size_t bi2 = 0; bi2 < chrom_bins.size(); ++bi2) dstb[bi2] += chrom_bins[bi2];
+            chrom_bins.clear();
+            active_bin_cid = -1;
+        };
+
+        while (sr.next_read(rec, bam_l2g[bi], umi_tag, cb_tag, nullptr, nullptr)) {
+            ++total_reads_p1;
+            if (rec.ref_id < prev_cid || (rec.ref_id == prev_cid && rec.start < prev_start)) {
+                any_bam_unsorted = true;
+            }
+            if (rec.ref_id != prev_cid || rec.start > cur_bundle_e + 50) {
+                ++est_loci_cnt;
+                cur_bundle_e = rec.end;
+            } else {
+                cur_bundle_e = std::max(cur_bundle_e, rec.end);
+            }
+            prev_cid = rec.ref_id;
+            prev_start = rec.start;
+
+            int32_t abp = 0;
+            for (const auto& ex : rec.exons) abp += (ex.second - ex.first);
+            if (len_res.size() < 16384) len_res.push_back(abp);
+            else {
+                rng_p1 = rng_p1 * 6364136223846793005ULL + 1442695040888963407ULL;
+                uint64_t j = rng_p1 % total_reads_p1;
+                if (j < 16384) len_res[static_cast<size_t>(j)] = abp;
+            }
+
+            if (rec.introns.empty()) {
+                ++total_unspliced_p1;
+                if (rec.ref_id != active_bin_cid) {
+                    flush_chrom_bins();
+                    active_bin_cid = rec.ref_id;
+                    int32_t clen = (rec.ref_id >= 0 && static_cast<size_t>(rec.ref_id) < ref_lens.size()) ? ref_lens[rec.ref_id] : 0;
+                    if (clen > 0) chrom_bins.assign(static_cast<size_t>((clen + 999) / 1000), 0u);
+                }
+                size_t bidx = static_cast<size_t>(rec.start / 1000);
+                if (bidx < chrom_bins.size() && chrom_bins[bidx] < UINT32_MAX) ++chrom_bins[bidx];
+            } else {
+                if (total_sampled_juncs < 200000) {
+                    auto& jm = sampled_juncs[rec.ref_id];
+                    for (const auto& iv : rec.introns) {
+                        if (jm.size() < 50000) { jm[iv] += 1; ++total_sampled_juncs; }
+                    }
+                }
+                char st = rec.strand;
+                if (st == 0 && fai.loaded) {
+                    const std::string& cn = ref_names[rec.ref_id];
+                    if (cn != active_fa_chrom) { fai.fetch_chrom(cn, active_fa_seq); active_fa_chrom = cn; }
+                    int pv = 0, mv = 0;
+                    std::string mt;
+                    for (const auto& iv : rec.introns) {
+                        if (get_dinuc_motif_code(&active_fa_seq, iv.first, iv.second, '+', mt)) {
+                            if (mt == "GTAG" || mt == "GCAG" || mt == "ATAC") ++pv;
+                            else if (mt == "CTAC" || mt == "CTGC" || mt == "GTAT") ++mv;
+                        }
+                    }
+                    if (pv > mv) st = '+';
+                    else if (mv > pv) st = '-';
+                }
+                if (st == '+' || st == '-') {
+                    bool is_p = ((rec.flag & 0x1u) != 0) && ((rec.flag & 0x8u) == 0);
+                    bool is_rev = (rec.flag & 0x10u) != 0;
+                    bool is_r1 = (rec.flag & 0x40u) != 0;
+                    char rd = is_rev ? '-' : '+';
+                    if (!is_p) { if (st == rd) ++se_f; else ++se_r; }
+                    else { bool fm = is_r1 ? (st == rd) : (st != rd); if (fm) ++pe_f; else ++pe_r; }
+                }
             }
         }
+        flush_chrom_bins();
+        if (sr.err_code != 0) return sr.err_code;
+    }
+    if (any_bam_unsorted) return -8;
+
+    if (stranded_mode == 1) cal.se_mode = cal.pe_mode = 1;
+    else if (stranded_mode == 2) cal.se_mode = cal.pe_mode = 2;
+    else if (stranded_mode == 3) cal.se_mode = cal.pe_mode = 3;
+    else {
         if (se_f + se_r >= 20) {
-            if (static_cast<double>(se_f) / (se_f + se_r) >= 0.85) se_mode = 1;
-            else if (static_cast<double>(se_r) / (se_f + se_r) >= 0.85) se_mode = 2;
+            if (static_cast<double>(se_f) / (se_f + se_r) >= 0.85) cal.se_mode = 1;
+            else if (static_cast<double>(se_r) / (se_f + se_r) >= 0.85) cal.se_mode = 2;
         }
         if (pe_f + pe_r >= 20) {
-            if (static_cast<double>(pe_f) / (pe_f + pe_r) >= 0.85) pe_mode = 1;
-            else if (static_cast<double>(pe_r) / (pe_f + pe_r) >= 0.85) pe_mode = 2;
+            if (static_cast<double>(pe_f) / (pe_f + pe_r) >= 0.85) cal.pe_mode = 1;
+            else if (static_cast<double>(pe_r) / (pe_f + pe_r) >= 0.85) cal.pe_mode = 2;
         }
     }
 
-    // Assign strand to unspliced reads when library is stranded + count unspliced background
-    uint64_t n_unspliced = 0;
-    for (auto& r : all_reads) {
-        if (r.introns.empty()) ++n_unspliced;
-        if (r.strand == 0) {
-            bool is_p = ((r.flag & 0x1u) != 0) && ((r.flag & 0x8u) == 0);
-            int mode = is_p ? pe_mode : se_mode;
-            if (mode == 1 || mode == 2) {
-                bool is_rev = (r.flag & 0x10u) != 0;
-                bool is_r1 = (r.flag & 0x40u) != 0;
-                char rd = is_rev ? '-' : '+', od = is_rev ? '+' : '-';
-                if (mode == 1) r.strand = (!is_p || is_r1) ? rd : od;
-                else r.strand = (!is_p || is_r1) ? od : rd;
-            }
-        }
+    if (!len_res.empty()) {
+        std::sort(len_res.begin(), len_res.end());
+        cal.med_read_len_bp = static_cast<double>(len_res[len_res.size() / 2]);
+        cal.p90_read_len_bp = static_cast<double>(len_res[(len_res.size() * 9) / 10]);
+        cal.has_long_reads = (cal.p90_read_len_bp >= 250.0);
     }
+
     uint64_t total_g_bp = 1;
     for (int32_t l : ref_lens) total_g_bp += static_cast<uint64_t>(std::max(l, 0));
-    double bg_density = static_cast<double>(n_unspliced) / static_cast<double>(total_g_bp);
+    cal.bg_density_per_bp = static_cast<double>(total_unspliced_p1) / static_cast<double>(total_g_bp);
 
-    // 2. Group reads by chromosome, propagate splice strand across paired mates, partition into loci!
-    int n_chrom = static_cast<int>(ref_names.size());
-    std::vector<std::vector<BamReadRec*>> by_chrom(n_chrom);
-    for (auto& r : all_reads) by_chrom[r.ref_id].push_back(&r);
-
-    struct LocusJob {
-        int ref_id;
-        char strand;
-        int locus_idx;
-        std::vector<const BamReadRec*> reads;
-    };
-    std::vector<LocusJob> jobs;
-
-    for (int cid = 0; cid < n_chrom; ++cid) {
-        auto& rl = by_chrom[cid];
-        if (rl.empty()) continue;
-
-        std::unordered_map<std::string, char> q_strand;
-        for (auto* r : rl) {
-            if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && !r->qname.empty() && (r->strand == '+' || r->strand == '-'))
-                q_strand[r->qname] = r->strand;
-        }
-        for (auto* r : rl) {
-            if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && !r->qname.empty() && r->strand == 0) {
-                auto it = q_strand.find(r->qname);
-                if (it != q_strand.end()) r->strand = it->second;
+    if (fai.loaded && !sampled_juncs.empty()) {
+        std::string cseq, m_fwd, m_rev;
+        for (const auto& [cid, jmap] : sampled_juncs) {
+            const std::string& cn = ref_names[cid];
+            if (!fai.fetch_chrom(cn, cseq)) continue;
+            for (const auto& [iv, cnt] : jmap) {
+                if (cnt < 2) continue;
+                if (get_dinuc_motif_code(&cseq, iv.first, iv.second, '+', m_fwd) &&
+                    get_dinuc_motif_code(&cseq, iv.first, iv.second, '-', m_rev)) {
+                    std::string key = (m_fwd == "GTAG" || m_fwd == "GCAG" || m_fwd == "ATAC") ? m_fwd :
+                                      ((m_rev == "GTAG" || m_rev == "GCAG" || m_rev == "ATAC") ? m_rev : m_fwd);
+                    cal.global_motif_cnts[key] += static_cast<double>(cnt);
+                    cal.global_motif_tot += static_cast<double>(cnt);
+                }
             }
         }
+        if (cal.global_motif_tot > 0.0) {
+            for (const auto& kv : cal.global_motif_cnts) {
+                if (kv.second >= 0.01 * cal.global_motif_tot) cal.global_canon_motifs.insert(kv.first);
+            }
+        }
+    }
+    sampled_juncs.clear();
+
+    cal.phi_lib = use_umi ? 0.0 : 0.05;
+    cal.n_loci_est = std::max<int>(static_cast<int>(est_loci_cnt), 100);
+
+    // Pass 2: Streaming coordinate-ordered bundle-by-bundle assembly
+    std::unordered_map<std::string, uint32_t> cb_intern;
+    std::vector<std::string> cb_names;
+    bool need_cells = (use_umi != 0 || !out_cell_matrix.empty());
+
+    std::vector<RefAssembledTx> all_txs;
+    int global_locus_counter = 0;
+
+    auto solve_chrom_batch = [&](
+        int32_t cid,
+        const std::string* fa_ptr,
+        std::vector<BamReadRec>& batch_reads,
+        int& locus_ctr_ref
+    ) {
+        if (batch_reads.empty()) return;
+        const std::string& cname = ref_names[cid];
+
+        std::unordered_map<uint64_t, char> q_strand;
+        for (auto& r : batch_reads) {
+            if (r.strand == 0 && fa_ptr && !r.introns.empty()) {
+                int pv = 0, mv = 0; std::string mt;
+                for (const auto& iv : r.introns) {
+                    if (get_dinuc_motif_code(fa_ptr, iv.first, iv.second, '+', mt)) {
+                        if (mt == "GTAG" || mt == "GCAG" || mt == "ATAC") ++pv;
+                        else if (mt == "CTAC" || mt == "CTGC" || mt == "GTAT") ++mv;
+                    }
+                }
+                if (pv > mv) r.strand = '+';
+                else if (mv > pv) r.strand = '-';
+            }
+            if (r.strand == 0) {
+                bool is_p = ((r.flag & 0x1u) != 0) && ((r.flag & 0x8u) == 0);
+                int mode = is_p ? cal.pe_mode : cal.se_mode;
+                if (mode == 1 || mode == 2) {
+                    bool is_rev = (r.flag & 0x10u) != 0, is_r1 = (r.flag & 0x40u) != 0;
+                    char rd = is_rev ? '-' : '+', od = is_rev ? '+' : '-';
+                    r.strand = (mode == 1) ? ((!is_p || is_r1) ? rd : od) : ((!is_p || is_r1) ? od : rd);
+                }
+            }
+            if (((r.flag & 0x1u) != 0) && !(r.flag & 0x8u) && r.qname_hash != 0 && (r.strand == '+' || r.strand == '-'))
+                q_strand[r.qname_hash] = r.strand;
+        }
+        for (auto& r : batch_reads) {
+            if (((r.flag & 0x1u) != 0) && !(r.flag & 0x8u) && r.qname_hash != 0 && r.strand == 0) {
+                auto it = q_strand.find(r.qname_hash);
+                if (it != q_strand.end()) r.strand = it->second;
+            }
+        }
+        q_strand.clear();
 
         std::vector<const BamReadRec*> st_plus, st_minus, st_un;
-        for (auto* r : rl) {
-            if (r->strand == '+') st_plus.push_back(r);
-            else if (r->strand == '-') st_minus.push_back(r);
-            else st_un.push_back(r);
+        for (const auto& r : batch_reads) {
+            if (r.strand == '+') st_plus.push_back(&r);
+            else if (r.strand == '-') st_minus.push_back(&r);
+            else st_un.push_back(&r);
         }
 
         struct SpanLocus { char strand; int32_t s, e; std::vector<const BamReadRec*> rs; };
@@ -1418,10 +1842,10 @@ static int run_ref_bam_pipeline(
 
         auto cluster_frags = [&](const std::vector<const BamReadRec*>& src, char st_c) {
             if (src.empty()) return;
-            std::unordered_map<std::string, std::vector<const BamReadRec*>> by_q;
+            std::unordered_map<uint64_t, std::vector<const BamReadRec*>> by_q;
             std::vector<std::tuple<int32_t, int32_t, std::vector<const BamReadRec*>>> frags;
             for (const auto* r : src) {
-                if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && !r->qname.empty()) by_q[r->qname].push_back(r);
+                if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && r->qname_hash != 0) by_q[r->qname_hash].push_back(r);
                 else frags.push_back({r->start, r->end, {r}});
             }
             for (auto& kv : by_q) {
@@ -1436,7 +1860,6 @@ static int run_ref_bam_pipeline(
             int32_t cs = std::get<0>(frags[0]), ce = std::get<1>(frags[0]);
             for (size_t i = 1; i < frags.size(); ++i) {
                 int32_t fs = std::get<0>(frags[i]), fe = std::get<1>(frags[i]);
-                // Allow <= 50 bp non-intronic bundle gap on sparse low-depth fragments (exon-gap bundling)
                 if (fs <= ce + 50) {
                     auto& fl = std::get<2>(frags[i]);
                     cur.insert(cur.end(), fl.begin(), fl.end());
@@ -1453,143 +1876,278 @@ static int run_ref_bam_pipeline(
         cluster_frags(st_plus, '+');
         cluster_frags(st_minus, '-');
 
-        // Build connected unstranded exon intervals FIRST so a 600-bp constitutive middle exon tiled by
-        // unspliced reads bridges left and right same-strand spliced sub-loci into ONE intact gene locus!
         if (!st_un.empty()) {
             std::sort(st_un.begin(), st_un.end(), [](const auto* a, const auto* b) { return a->start < b->start; });
-            // Group st_un into contiguous coverage spans (gap <= 50 bp)
             struct UnSpan { int32_t s, e; std::vector<const BamReadRec*> rs; };
             std::vector<UnSpan> uspans;
             for (const auto* r : st_un) {
                 if (!uspans.empty() && r->start <= uspans.back().e + 50) {
                     uspans.back().rs.push_back(r);
                     uspans.back().e = std::max(uspans.back().e, r->end);
-                } else {
-                    uspans.push_back({r->start, r->end, {r}});
-                }
+                } else uspans.push_back({r->start, r->end, {r}});
             }
-            // Attach each unstranded exon span to ALL overlapping stranded loci (and bridge same-strand loci it spans!)
             std::sort(cloci.begin(), cloci.end(), [](const auto& a, const auto& b) { return a.s < b.s; });
-            std::vector<const BamReadRec*> leftover;
-            size_t li = 0;
+            std::vector<const BamReadRec*> pure_un;
+            size_t l_ptr = 0;
             for (auto& us : uspans) {
-                while (li < cloci.size() && cloci[li].e + 50 < us.s) ++li;
-                std::vector<size_t> hit_p, hit_m;
-                for (size_t j = li; j < cloci.size() && cloci[j].s <= us.e + 50; ++j) {
-                    if (us.s <= cloci[j].e + 50 && us.e + 50 >= cloci[j].s) {
-                        if (cloci[j].strand == '+') hit_p.push_back(j);
-                        else if (cloci[j].strand == '-') hit_m.push_back(j);
+                while (l_ptr < cloci.size() && cloci[l_ptr].e + 50 < us.s) ++l_ptr;
+                std::vector<size_t> ov_p, ov_m;
+                for (size_t k = l_ptr; k < cloci.size() && cloci[k].s <= us.e + 50; ++k) {
+                    if (cloci[k].e + 50 >= us.s) {
+                        if (cloci[k].strand == '+') ov_p.push_back(k);
+                        else ov_m.push_back(k);
                     }
                 }
-                if (!hit_p.empty() || !hit_m.empty()) {
-                    // Attach us.rs to the first hit of each matching strand, and expand span to bridge same-strand hits!
-                    for (auto* hits : {&hit_p, &hit_m}) {
-                        if (hits->empty()) continue;
-                        size_t j0 = (*hits)[0];
-                        cloci[j0].rs.insert(cloci[j0].rs.end(), us.rs.begin(), us.rs.end());
-                        cloci[j0].s = std::min(cloci[j0].s, us.s);
-                        cloci[j0].e = std::max(cloci[j0].e, us.e);
-                        for (size_t k = 1; k < hits->size(); ++k) {
-                            size_t jk = (*hits)[k];
-                            cloci[j0].rs.insert(cloci[j0].rs.end(), cloci[jk].rs.begin(), cloci[jk].rs.end());
-                            cloci[j0].s = std::min(cloci[j0].s, cloci[jk].s);
-                            cloci[j0].e = std::max(cloci[j0].e, cloci[jk].e);
-                            cloci[jk].rs.clear();
-                            cloci[jk].e = cloci[jk].s - 1000;
-                        }
-                    }
+                if (ov_p.empty() && ov_m.empty()) {
+                    pure_un.insert(pure_un.end(), us.rs.begin(), us.rs.end());
                 } else {
-                    leftover.insert(leftover.end(), us.rs.begin(), us.rs.end());
+                    auto merge_strand = [&](const std::vector<size_t>& idxs) {
+                        if (idxs.empty()) return;
+                        size_t dst = idxs[0];
+                        cloci[dst].rs.insert(cloci[dst].rs.end(), us.rs.begin(), us.rs.end());
+                        cloci[dst].s = std::min(cloci[dst].s, us.s);
+                        cloci[dst].e = std::max(cloci[dst].e, us.e);
+                        for (size_t j = 1; j < idxs.size(); ++j) {
+                            size_t src = idxs[j];
+                            cloci[dst].rs.insert(cloci[dst].rs.end(), cloci[src].rs.begin(), cloci[src].rs.end());
+                            cloci[dst].s = std::min(cloci[dst].s, cloci[src].s);
+                            cloci[dst].e = std::max(cloci[dst].e, cloci[src].e);
+                            cloci[src].rs.clear();
+                            cloci[src].e = -1000;
+                        }
+                    };
+                    merge_strand(ov_p);
+                    merge_strand(ov_m);
                 }
             }
-            // Compact non-empty cloci
-            std::vector<SpanLocus> active_cl;
-            for (auto& sl : cloci) if (!sl.rs.empty()) active_cl.push_back(std::move(sl));
-            cloci = std::move(active_cl);
-            cluster_frags(leftover, '.');
+            cloci.erase(std::remove_if(cloci.begin(), cloci.end(), [](const SpanLocus& l) { return l.rs.empty(); }), cloci.end());
+            cluster_frags(pure_un, '.');
         }
 
-        int l_idx = 0;
-        for (auto& sl : cloci) {
-            ++l_idx;
-            jobs.push_back({cid, sl.strand, l_idx, std::move(sl.rs)});
+        size_t n_j = cloci.size();
+        int base_idx = locus_ctr_ref;
+        locus_ctr_ref += static_cast<int>(n_j);
+        std::vector<std::vector<RefAssembledTx>> per_job(n_j);
+
+#pragma omp parallel for schedule(dynamic, 4)
+        for (size_t i = 0; i < n_j; ++i) {
+            per_job[i] = process_raw_bundle_cpp(
+                cname, cloci[i].strand, base_idx + static_cast<int>(i) + 1,
+                cloci[i].rs, fa_ptr, cal, guide, use_umi != 0);
+        }
+        for (auto& v : per_job) for (auto& tx : v) all_txs.push_back(std::move(tx));
+        batch_reads.clear();
+    };
+
+    auto next_pe_bound = [](const BamReadRec& r) -> int32_t {
+        bool is_pe = ((r.flag & 0x1u) != 0) && ((r.flag & 0x8u) == 0);
+        if (is_pe && r.next_ref_id == r.ref_id && r.next_pos >= r.start && r.next_pos - r.start <= 25000)
+            return r.next_pos + 1000;
+        return -1;
+    };
+
+    constexpr size_t kBatchReadLimit = 262144;
+    constexpr int kBatchBundleLimit = 128;
+
+    if (bam_paths.size() == 1) {
+        StreamingBamReader sr;
+        int rc = 0;
+        if (!sr.open(bam_paths[0], rc)) return rc;
+        BamReadRec rec;
+        int32_t active_cid = -1, cur_bundle_end = -1, open_pe_end = -1;
+        std::string active_fa_seq;
+        const std::string* active_fa_ptr = nullptr;
+        std::vector<BamReadRec> batch_reads;
+        int n_closed_bundles = 0;
+
+        while (sr.next_read(rec, bam_l2g[0], umi_tag, cb_tag,
+                            need_cells ? &cb_intern : nullptr,
+                            need_cells ? &cb_names : nullptr)) {
+            int32_t pb = next_pe_bound(rec);
+            if (rec.ref_id != active_cid) {
+                if (!batch_reads.empty()) solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+                active_cid = rec.ref_id;
+                active_fa_seq.clear();
+                active_fa_ptr = (fai.loaded && fai.fetch_chrom(ref_names[active_cid], active_fa_seq)) ? &active_fa_seq : nullptr;
+                cur_bundle_end = rec.end;
+                open_pe_end = pb;
+                n_closed_bundles = 0;
+            } else if (rec.start > cur_bundle_end + 50 && rec.start > open_pe_end) {
+                ++n_closed_bundles;
+                if (batch_reads.size() >= kBatchReadLimit || n_closed_bundles >= kBatchBundleLimit) {
+                    solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+                    n_closed_bundles = 0;
+                }
+                cur_bundle_end = rec.end;
+                open_pe_end = pb;
+            } else {
+                cur_bundle_end = std::max(cur_bundle_end, rec.end);
+                if (pb > open_pe_end) open_pe_end = pb;
+            }
+            batch_reads.push_back(std::move(rec));
+        }
+        if (sr.err_code != 0) return sr.err_code;
+        if (!batch_reads.empty() && active_cid >= 0)
+            solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+    } else {
+        std::vector<StreamingBamReader> readers(bam_paths.size());
+        std::vector<BamReadRec> heads(bam_paths.size());
+        std::vector<bool> alive(bam_paths.size(), false);
+        for (size_t bi = 0; bi < bam_paths.size(); ++bi) {
+            int rc = 0;
+            if (!readers[bi].open(bam_paths[bi], rc)) return rc;
+            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[bi], umi_tag, cb_tag,
+                                              need_cells ? &cb_intern : nullptr,
+                                              need_cells ? &cb_names : nullptr);
+            if (readers[bi].err_code != 0) return readers[bi].err_code;
+        }
+        struct HeapNode { int32_t cid; int32_t start; size_t bi; };
+        auto cmp = [](const HeapNode& a, const HeapNode& b) {
+            if (a.cid != b.cid) return a.cid > b.cid;
+            if (a.start != b.start) return a.start > b.start;
+            return a.bi > b.bi;
+        };
+        std::priority_queue<HeapNode, std::vector<HeapNode>, decltype(cmp)> pq(cmp);
+        for (size_t bi = 0; bi < bam_paths.size(); ++bi) if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].start, bi});
+
+        int32_t active_cid = -1, cur_bundle_end = -1, open_pe_end = -1;
+        std::string active_fa_seq;
+        const std::string* active_fa_ptr = nullptr;
+        std::vector<BamReadRec> batch_reads;
+        int n_closed_bundles = 0;
+
+        while (!pq.empty()) {
+            auto top = pq.top(); pq.pop();
+            size_t bi = top.bi;
+            BamReadRec rec = std::move(heads[bi]);
+            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[bi], umi_tag, cb_tag,
+                                              need_cells ? &cb_intern : nullptr,
+                                              need_cells ? &cb_names : nullptr);
+            if (readers[bi].err_code != 0) return readers[bi].err_code;
+            if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].start, bi});
+
+            int32_t pb = next_pe_bound(rec);
+            if (rec.ref_id != active_cid) {
+                if (!batch_reads.empty() && active_cid >= 0)
+                    solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+                active_cid = rec.ref_id;
+                active_fa_seq.clear();
+                active_fa_ptr = (fai.loaded && fai.fetch_chrom(ref_names[active_cid], active_fa_seq)) ? &active_fa_seq : nullptr;
+                cur_bundle_end = rec.end;
+                open_pe_end = pb;
+                n_closed_bundles = 0;
+            } else if (rec.start > cur_bundle_end + 50 && rec.start > open_pe_end) {
+                ++n_closed_bundles;
+                if (batch_reads.size() >= kBatchReadLimit || n_closed_bundles >= kBatchBundleLimit) {
+                    solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+                    n_closed_bundles = 0;
+                }
+                cur_bundle_end = rec.end;
+                open_pe_end = pb;
+            } else {
+                cur_bundle_end = std::max(cur_bundle_end, rec.end);
+                if (pb > open_pe_end) open_pe_end = pb;
+            }
+            batch_reads.push_back(std::move(rec));
+        }
+        if (!batch_reads.empty() && active_cid >= 0)
+            solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+    }
+
+    // Assign strictly unique sequential per-chromosome gene_id / transcript_id (zero collision across split loci)
+    {
+        std::unordered_map<std::string, int> chrom_gene_ctr;
+        std::unordered_map<std::string, std::string> raw_gid_to_clean;
+        std::unordered_map<std::string, int> clean_gid_tx_ctr;
+        for (auto& tx : all_txs) {
+            auto it = raw_gid_to_clean.find(tx.gene_id);
+            std::string clean_gid;
+            if (it == raw_gid_to_clean.end()) {
+                int gnum = ++chrom_gene_ctr[tx.chrom];
+                clean_gid = "WEFT." + tx.chrom + "." + std::to_string(gnum);
+                raw_gid_to_clean[tx.gene_id] = clean_gid;
+            } else {
+                clean_gid = it->second;
+            }
+            int tnum = ++clean_gid_tx_ctr[clean_gid];
+            tx.gene_id = clean_gid;
+            tx.transcript_id = clean_gid + "." + std::to_string(tnum);
         }
     }
 
-    int n_jobs = static_cast<int>(jobs.size());
-    int n_loci_total = std::max(n_jobs, 1);
-    std::vector<std::vector<RefAssembledTx>> per_job(n_jobs);
-
-    // 3. Parallel OpenMP locus assembly across all CPU threads!
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int i = 0; i < n_jobs; ++i) {
-        const auto& job = jobs[i];
-        const std::string& cname = ref_names[job.ref_id];
-        auto fit = fasta_seqs.find(cname);
-        const std::string* fptr = (fit != fasta_seqs.end()) ? &fit->second : nullptr;
-        per_job[i] = assemble_locus_ref_cpp(cname, job.strand, job.locus_idx, job.reads, fptr, n_loci_total, bg_density, 0.05, use_umi != 0);
-    }
-
-    std::vector<RefAssembledTx> all_txs;
-    for (auto& v : per_job) {
-        for (auto& t : v) all_txs.push_back(std::move(t));
-    }
-
-    // 4. Compute TPM across all emitted transcripts
-    double tot_rpk = 0.0;
-    std::vector<double> rpks(all_txs.size(), 0.0);
+    std::vector<double> rpk(all_txs.size(), 0.0);
+    double sum_rpk = 0.0;
     for (size_t i = 0; i < all_txs.size(); ++i) {
         double kb = 0.0;
         for (auto [a, b] : all_txs[i].exons) kb += static_cast<double>(b - a + 1);
-        rpks[i] = all_txs[i].abundance / std::max(kb / 1000.0, 0.05);
-        tot_rpk += rpks[i];
+        kb = std::max(kb / 1000.0, 0.05);
+        rpk[i] = all_txs[i].abundance / kb;
+        sum_rpk += rpk[i];
     }
-    if (tot_rpk > 0.0) {
-        for (size_t i = 0; i < all_txs.size(); ++i) all_txs[i].tpm = 1e6 * rpks[i] / tot_rpk;
-    }
+    double tpm_scale = (sum_rpk > 1e-12) ? (1e6 / sum_rpk) : 0.0;
+    for (size_t i = 0; i < all_txs.size(); ++i) all_txs[i].tpm = rpk[i] * tpm_scale;
 
-    // 5. Write standard GTF
-    std::ofstream gf(out_gtf);
-    if (!gf) return -2;
-    gf << "# WEFT unified isoform transcriptome assembly (v0.2.0)\n";
-    gf << std::fixed;
+    std::ofstream gtf(out_gtf);
+    if (!gtf) return -3;
+    gtf << "# WEFT v0.4.0 reference-guided isoform assembly\n";
+    gtf << std::fixed << std::setprecision(3);
     for (const auto& tx : all_txs) {
         int32_t ts = tx.exons.front().first, te = tx.exons.back().second;
-        gf << tx.chrom << "\tWEFT\ttranscript\t" << ts << "\t" << te << "\t1000\t" << tx.strand << "\t.\t"
-           << "gene_id \"" << tx.gene_id << "\"; transcript_id \"" << tx.transcript_id
-           << "\"; cov \"" << std::setprecision(2) << tx.abundance
-           << "\"; TPM \"" << std::setprecision(2) << tx.tpm
-           << "\"; delta_mdl \"" << std::setprecision(2) << tx.delta_mdl
-           << "\"; phasing_certified \"" << (tx.phasing_certified ? 1 : 0)
-           << "\"; unphased_bridges \"" << tx.n_unphased << "\";\n";
-        for (size_t ei = 0; ei < tx.exons.size(); ++ei) {
-            gf << tx.chrom << "\tWEFT\texon\t" << tx.exons[ei].first << "\t" << tx.exons[ei].second
-               << "\t1000\t" << tx.strand << "\t.\t"
-               << "gene_id \"" << tx.gene_id << "\"; transcript_id \"" << tx.transcript_id
-               << "\"; exon_number \"" << (ei + 1) << "\";\n";
+        gtf << tx.chrom << "\tWEFT\ttranscript\t" << ts << "\t" << te << "\t1000\t" << tx.strand << "\t.\t"
+            << "gene_id \"" << tx.gene_id << "\"; transcript_id \"" << tx.transcript_id
+            << "\"; cov \"" << tx.abundance << "\"; TPM \"" << tx.tpm
+            << "\"; delta_mdl \"" << tx.delta_mdl
+            << "\"; phasing_certified \"" << (tx.phasing_certified ? "true" : "false")
+            << "\"; unphased_bridges \"" << tx.n_unphased
+            << "\"; cross_cell_phased \"" << (tx.cross_cell_phased ? "true" : "false") << "\";\n";
+        for (size_t j = 0; j < tx.exons.size(); ++j) {
+            gtf << tx.chrom << "\tWEFT\texon\t" << tx.exons[j].first << "\t" << tx.exons[j].second
+                << "\t1000\t" << tx.strand << "\t.\t"
+                << "gene_id \"" << tx.gene_id << "\"; transcript_id \"" << tx.transcript_id
+                << "\"; exon_number \"" << (j + 1) << "\";\n";
         }
     }
-    gf.close();
+    gtf.close();
 
-    // 6. Optional spliced transcript FASTA
-    if (!out_fasta.empty() && !fasta_seqs.empty()) {
-        std::ofstream ff(out_fasta);
-        if (!ff) return -2;
-        for (const auto& tx : all_txs) {
-            auto fit = fasta_seqs.find(tx.chrom);
-            if (fit == fasta_seqs.end()) continue;
-            const std::string& cs = fit->second;
-            std::string seq;
-            for (auto [a, b] : tx.exons) {
-                int32_t s0 = std::max<int32_t>(0, a - 1);
-                int32_t e0 = std::min<int32_t>(static_cast<int32_t>(cs.size()), b);
-                if (e0 > s0) seq.append(cs, s0, e0 - s0);
+    if (!out_fasta.empty() && fai.loaded) {
+        std::ofstream fa(out_fasta);
+        if (!fa) return -3;
+        std::map<std::string, std::vector<size_t>> by_ch;
+        for (size_t i = 0; i < all_txs.size(); ++i) by_ch[all_txs[i].chrom].push_back(i);
+        std::string cseq;
+        for (const auto& [cn, idxs] : by_ch) {
+            if (!fai.fetch_chrom(cn, cseq)) continue;
+            for (size_t i : idxs) {
+                const auto& tx = all_txs[i];
+                std::string seq;
+                for (auto [a, b] : tx.exons) {
+                    int32_t s0 = std::max(0, a - 1);
+                    int32_t e0 = std::min(static_cast<int32_t>(cseq.size()), b);
+                    if (e0 > s0) seq.append(cseq, static_cast<size_t>(s0), static_cast<size_t>(e0 - s0));
+                }
+                if (tx.strand == '-') {
+                    std::reverse(seq.begin(), seq.end());
+                    for (char& ch : seq) ch = rc_base_c(ch);
+                }
+                fa << ">" << tx.transcript_id << " gene=" << tx.gene_id
+                   << " cov=" << std::fixed << std::setprecision(2) << tx.abundance
+                   << " unphased_bridges=" << tx.n_unphased << "\n" << seq << "\n";
             }
-            if (tx.strand == '-') seq = revcomp_ref(seq);
-            ff << ">" << tx.transcript_id << " gene=" << tx.gene_id
-               << " cov=" << std::fixed << std::setprecision(2) << tx.abundance
-               << " TPM=" << tx.tpm << " unphased_bridges=" << tx.n_unphased << "\n"
-               << seq << "\n";
+        }
+    }
+
+    if (!out_cell_matrix.empty()) {
+        std::ofstream cm(out_cell_matrix);
+        if (!cm) return -3;
+        cm << "cell_barcode\ttranscript_id\tgene_id\tcount\n";
+        cm << std::fixed << std::setprecision(3);
+        for (const auto& tx : all_txs) {
+            for (const auto& kv : tx.cell_counts) {
+                if (kv.first >= 1 && kv.first <= cb_names.size() && kv.second > 1e-6) {
+                    cm << cb_names[kv.first - 1] << "\t" << tx.transcript_id << "\t"
+                       << tx.gene_id << "\t" << kv.second << "\n";
+                }
+            }
         }
     }
 
@@ -1597,4 +2155,4 @@ static int run_ref_bam_pipeline(
     return 0;
 }
 
-} // namespace weft
+}  // namespace weft

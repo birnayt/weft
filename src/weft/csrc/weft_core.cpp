@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -39,6 +40,7 @@ struct MEU {
     std::vector<int> path;
     std::vector<int> mate_path;  // empty if single-end / long read / merged PE
     double weight = 1.0;
+    uint32_t cell_id = 0;
 };
 
 struct SegmentDAG {
@@ -60,6 +62,7 @@ struct SegmentDAG {
     double eps_hat = 0.005;
     double alpha_fwer = 0.01;
     int k_overlap = 0;  // k-mer overlap length for de novo sequence stitching (0 for ref-guided)
+    double med_read_len_bp = 0.0;
 };
 
 struct LocusSolution {
@@ -70,6 +73,8 @@ struct LocusSolution {
     double delta_mdl = 0.0;
     double gamma_3p = 0.0;
     double theta0 = 0.0;
+    bool cross_cell_phased = false;
+    std::vector<std::unordered_map<uint32_t, double>> cell_abundances;
 };
 
 // ---------------------------------------------------------------------------
@@ -491,25 +496,37 @@ static double fullspace_mdl(
     double struct_cost = set_struct_bits(dag, paths);
 
     // Exact Fisher-Laplace NML complexity: 0.5 * logdet(diag(theta) * FIM * diag(theta) + I)
+    // (O(P*M) diagonal guard when P > 64 prevents O(P^3 + P^2*M) blowup on giant multi-isoform loci)
     std::vector<double> ef_w(M, 0.0);
     for (size_t i = 0; i < M; ++i) {
         ef_w[i] = 1.0 / std::max(lam[i] * (1.0 + dag.phi_disp * lam[i]), 1e-12);
     }
     int k = static_cast<int>(P);
-    std::vector<double> FIM_sc(k * k, 0.0);
-    for (int a = 0; a < k; ++a) {
-        for (int b = a; b < k; ++b) {
+    double ld = -1.0;
+    if (k <= 64) {
+        std::vector<double> FIM_sc(k * k, 0.0);
+        for (int a = 0; a < k; ++a) {
+            for (int b = a; b < k; ++b) {
+                double s = 0.0;
+                const auto& ca = K_cols[a];
+                const auto& cb = K_cols[b];
+                for (size_t i = 0; i < M; ++i) s += ef_w[i] * ca[i] * cb[i];
+                double v = s * theta[a] * theta[b];
+                FIM_sc[a * k + b] = v;
+                FIM_sc[b * k + a] = v;
+            }
+            FIM_sc[a * k + a] += 1.0;
+        }
+        ld = spd_logdet(FIM_sc, k);
+    } else {
+        ld = 0.0;
+        for (int a = 0; a < k; ++a) {
             double s = 0.0;
             const auto& ca = K_cols[a];
-            const auto& cb = K_cols[b];
-            for (size_t i = 0; i < M; ++i) s += ef_w[i] * ca[i] * cb[i];
-            double v = s * theta[a] * theta[b];
-            FIM_sc[a * k + b] = v;
-            FIM_sc[b * k + a] = v;
+            for (size_t i = 0; i < M; ++i) s += ef_w[i] * ca[i] * ca[i];
+            ld += std::log(1.0 + s * theta[a] * theta[a]);
         }
-        FIM_sc[a * k + a] += 1.0;
     }
-    double ld = spd_logdet(FIM_sc, k);
     double bic_floor = 0.5 * static_cast<double>(P) * std::log(std::max(W_loc, std::exp(1.0)));
     double nml_comp = (ld >= 0.0) ? (0.5 * ld) : bic_floor;
     return nll + struct_cost + std::max(nml_comp, bic_floor);
@@ -961,7 +978,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         if (dag.k_overlap > 0) {
             llr = W_total * std::log(W_total / mu_bg) - (W_total - mu_bg);
         } else {
-            double phi_bg = std::max(dag.phi_disp, 0.25);
+            double phi_bg = std::max(dag.phi_disp, 0.10);
             double r_bg = 1.0 / phi_bg;
             llr = W_total * std::log(W_total / mu_bg) - (W_total + r_bg) * std::log((W_total + r_bg) / (mu_bg + r_bg));
         }
@@ -992,7 +1009,8 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         }
         if (!obs_bps.empty()) {
             std::sort(obs_bps.begin(), obs_bps.end());
-            ref_span_bp = std::max(50.0, std::min(500.0, obs_bps[obs_bps.size() / 2]));
+            double cap_span = std::max(500.0, dag.med_read_len_bp);
+            ref_span_bp = std::max(50.0, std::min(cap_span, obs_bps[obs_bps.size() / 2]));
         }
     }
 
@@ -1051,8 +1069,9 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     SubpathAutomaton aut;
     aut.build(dag, classes, ref_span_bp);
 
-    // Forward Dinkelbach Column Generation (self-stopping, bounded at 256 CG steps)
-    for (int step = 0; step < 256; ++step) {
+    // Forward Dinkelbach Column Generation (self-stopping when no candidate improves MDL)
+    int max_cg_steps = (dag.k_overlap > 0) ? 256 : std::max(256, 4 * dag.n_nodes);
+    for (int step = 0; step < max_cg_steps; ++step) {
         std::vector<double> ratios(M, 0.0), lam_vec(M, 0.0);
         for (size_t i = 0; i < M; ++i) {
             double lv = theta0 * lam0[i];
@@ -1313,6 +1332,245 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     sol.abundances = std::move(theta);
     sol.unphased_bridges = detect_unphased_bridges(sol.paths, classes);
 
+    // Native C++20 cross-cell NNLS + uncapped Bonferroni permutation bridge-lifting (when cell_id strata exist)
+    if (!sol.unphased_bridges.empty() && sol.paths.size() >= 2) {
+        std::unordered_map<uint32_t, int> cell_to_idx;
+        for (const auto& m : meus) {
+            if (m.cell_id != 0 && !cell_to_idx.count(m.cell_id)) {
+                int cid = static_cast<int>(cell_to_idx.size());
+                cell_to_idx[m.cell_id] = cid;
+            }
+        }
+        int n_cells = static_cast<int>(cell_to_idx.size());
+        if (n_cells >= 5) {
+            int n_br = static_cast<int>(sol.unphased_bridges.size());
+            double alpha_bonf = dag.alpha_fwer / std::max(n_br, 1);
+            int n_perm = std::min(50000, std::max(400, static_cast<int>(std::ceil(10.0 / std::max(alpha_bonf, 1e-5)))));
+            std::vector<int> still_unphased;
+            std::vector<std::vector<int>> cur_paths = sol.paths;
+            std::vector<double> cur_abund = sol.abundances;
+            bool any_phased = false;
+
+            auto solve_nnls_col = [](const std::vector<std::vector<double>>& A, const std::vector<double>& b_vec, int n_row, int n_col) -> std::vector<double> {
+                std::vector<double> x(n_col, 0.0), r = b_vec, col_norm2(n_col, 0.0);
+                for (int j = 0; j < n_col; ++j)
+                    for (int i = 0; i < n_row; ++i) col_norm2[j] += A[i][j] * A[i][j];
+                for (int it = 0; it < 60; ++it) {
+                    double max_d = 0.0;
+                    for (int j = 0; j < n_col; ++j) {
+                        if (col_norm2[j] <= 1e-12) continue;
+                        double dot = 0.0;
+                        for (int i = 0; i < n_row; ++i) dot += A[i][j] * r[i];
+                        double x_new = std::max(0.0, x[j] + dot / col_norm2[j]);
+                        double dx = x_new - x[j];
+                        if (std::abs(dx) > 1e-12) {
+                            x[j] = x_new;
+                            for (int i = 0; i < n_row; ++i) r[i] -= dx * A[i][j];
+                            max_d = std::max(max_d, std::abs(dx));
+                        }
+                    }
+                    if (max_d < 1e-9) break;
+                }
+                return x;
+            };
+
+            for (int b : sol.unphased_bridges) {
+                std::map<std::vector<int>, int> pre_map, suf_map;
+                std::vector<std::vector<int>> pres, sufs;
+                for (const auto& p : cur_paths) {
+                    int idx = find_node_idx(p, b);
+                    if (idx > 0 && idx + 1 < static_cast<int>(p.size())) {
+                        std::vector<int> pre(p.begin(), p.begin() + idx);
+                        std::vector<int> suf(p.begin() + idx + 1, p.end());
+                        if (!pre_map.count(pre)) { pre_map[pre] = static_cast<int>(pres.size()); pres.push_back(pre); }
+                        if (!suf_map.count(suf)) { suf_map[suf] = static_cast<int>(sufs.size()); sufs.push_back(suf); }
+                    }
+                }
+                int Dp = static_cast<int>(pres.size()), Ds = static_cast<int>(sufs.size());
+                if (Dp < 2 || Ds < 2) { still_unphased.push_back(b); continue; }
+
+                std::vector<std::vector<double>> pre_c(n_cells, std::vector<double>(Dp, 0.0));
+                std::vector<std::vector<double>> suf_c(n_cells, std::vector<double>(Ds, 0.0));
+                for (const auto& m : meus) {
+                    auto cit = cell_to_idx.find(m.cell_id);
+                    if (cit == cell_to_idx.end()) continue;
+                    int ci = cit->second;
+                    int hit_p = -1, cnt_p = 0;
+                    for (int j = 0; j < Dp; ++j) {
+                        bool ok = true, any_pre = false;
+                        for (int x : m.path) {
+                            if (x < b) { any_pre = true; if (find_node_idx(pres[j], x) < 0) { ok = false; break; } }
+                        }
+                        if (ok && any_pre) { hit_p = j; ++cnt_p; }
+                    }
+                    if (cnt_p == 1) pre_c[ci][hit_p] += m.weight;
+                    int hit_s = -1, cnt_s = 0;
+                    for (int j = 0; j < Ds; ++j) {
+                        bool ok = true, any_suf = false;
+                        for (int x : m.path) {
+                            if (x > b) { any_suf = true; if (find_node_idx(sufs[j], x) < 0) { ok = false; break; } }
+                        }
+                        if (ok && any_suf) { hit_s = j; ++cnt_s; }
+                    }
+                    if (cnt_s == 1) suf_c[ci][hit_s] += m.weight;
+                }
+
+                std::vector<int> vcells;
+                for (int ci = 0; ci < n_cells; ++ci) {
+                    double sp = 0.0, ss = 0.0;
+                    for (double v : pre_c[ci]) sp += v;
+                    for (double v : suf_c[ci]) ss += v;
+                    if (sp >= 2.0 && ss >= 2.0) vcells.push_back(ci);
+                }
+                int nv = static_cast<int>(vcells.size());
+                if (nv < 5) { still_unphased.push_back(b); continue; }
+
+                std::vector<std::vector<double>> Pf(nv, std::vector<double>(Dp, 0.0));
+                std::vector<std::vector<double>> Qf(nv, std::vector<double>(Ds, 0.0));
+                double sum_p = 0.0, sum_q = 0.0;
+                for (int i = 0; i < nv; ++i) {
+                    int ci = vcells[i];
+                    double sp = 0.0, ss = 0.0;
+                    for (double v : pre_c[ci]) sp += v;
+                    for (double v : suf_c[ci]) ss += v;
+                    for (int j = 0; j < Dp; ++j) { Pf[i][j] = pre_c[ci][j] / sp; sum_p += Pf[i][j]; }
+                    for (int j = 0; j < Ds; ++j) { Qf[i][j] = suf_c[ci][j] / ss; sum_q += Qf[i][j]; }
+                }
+                double mean_p = sum_p / (nv * Dp), mean_q = sum_q / (nv * Ds);
+                double var_p = 0.0, var_q = 0.0;
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) var_p += (Pf[i][j] - mean_p) * (Pf[i][j] - mean_p);
+                    for (int j = 0; j < Ds; ++j) var_q += (Qf[i][j] - mean_q) * (Qf[i][j] - mean_q);
+                }
+                if (std::sqrt(var_p / (nv * Dp)) < 0.05 || std::sqrt(var_q / (nv * Ds)) < 0.05) {
+                    still_unphased.push_back(b); continue;
+                }
+
+                std::vector<std::vector<double>> M_hat(Dp, std::vector<double>(Ds, 0.0));
+                for (int k = 0; k < Ds; ++k) {
+                    std::vector<double> qk(nv);
+                    for (int i = 0; i < nv; ++i) qk[i] = Qf[i][k];
+                    auto mk = solve_nnls_col(Pf, qk, nv, Dp);
+                    for (int j = 0; j < Dp; ++j) M_hat[j][k] = mk[j];
+                }
+                for (int j = 0; j < Dp; ++j) {
+                    double rs = 0.0;
+                    for (int k = 0; k < Ds; ++k) rs += M_hat[j][k];
+                    for (int k = 0; k < Ds; ++k) M_hat[j][k] = (rs > 1e-12) ? (M_hat[j][k] / rs) : (1.0 / Ds);
+                }
+                double ss_res = 0.0, ss_tot = 0.0;
+                std::vector<double> q_col_mean(Ds, 0.0), p_col_mean(Dp, 0.0);
+                for (int k = 0; k < Ds; ++k) { for (int i = 0; i < nv; ++i) q_col_mean[k] += Qf[i][k]; q_col_mean[k] /= nv; }
+                for (int j = 0; j < Dp; ++j) { for (int i = 0; i < nv; ++i) p_col_mean[j] += Pf[i][j]; p_col_mean[j] /= nv; }
+                for (int i = 0; i < nv; ++i) {
+                    for (int k = 0; k < Ds; ++k) {
+                        double pred = 0.0;
+                        for (int j = 0; j < Dp; ++j) pred += Pf[i][j] * M_hat[j][k];
+                        ss_res += (Qf[i][k] - pred) * (Qf[i][k] - pred);
+                        ss_tot += (Qf[i][k] - q_col_mean[k]) * (Qf[i][k] - q_col_mean[k]);
+                    }
+                }
+                double r2_fit = 1.0 - (ss_res / std::max(ss_tot, 1e-12));
+
+                auto frob_cov = [&](const std::vector<int>& perm) -> double {
+                    double s2 = 0.0;
+                    for (int j = 0; j < Dp; ++j) {
+                        for (int k = 0; k < Ds; ++k) {
+                            double c = 0.0;
+                            for (int i = 0; i < nv; ++i) c += (Pf[i][j] - p_col_mean[j]) * (Qf[perm[i]][k] - q_col_mean[k]);
+                            c /= nv;
+                            s2 += c * c;
+                        }
+                    }
+                    return s2;
+                };
+                std::vector<int> id_perm(nv);
+                std::iota(id_perm.begin(), id_perm.end(), 0);
+                double obs_frob = frob_cov(id_perm);
+                std::vector<int> perm = id_perm;
+                uint64_t rng_st = static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(nv) * 9176ULL + 17ULL;
+                int exceed = 0;
+                for (int pi = 0; pi < n_perm; ++pi) {
+                    for (int i = nv - 1; i > 0; --i) {
+                        rng_st = rng_st * 6364136223846793005ULL + 1442695040888963407ULL;
+                        int sw = static_cast<int>((rng_st >> 33) % static_cast<uint64_t>(i + 1));
+                        std::swap(perm[i], perm[sw]);
+                    }
+                    if (frob_cov(perm) >= obs_frob - 1e-12) ++exceed;
+                }
+                double p_val = static_cast<double>(exceed + 1) / static_cast<double>(n_perm + 1);
+                if (p_val > alpha_bonf || r2_fit < 0.80) {
+                    still_unphased.push_back(b); continue;
+                }
+
+                double tot_loc = 0.0;
+                for (double a : cur_abund) tot_loc += a;
+                std::vector<double> tot_pre(Dp, 0.0);
+                double tot_pre_sum = 0.0;
+                for (int ci : vcells) for (int j = 0; j < Dp; ++j) { tot_pre[j] += pre_c[ci][j]; tot_pre_sum += pre_c[ci][j]; }
+                tot_pre_sum = std::max(tot_pre_sum, 1.0);
+                std::vector<std::vector<int>> next_paths;
+                std::vector<double> next_abund;
+                for (size_t i = 0; i < cur_paths.size(); ++i) {
+                    if (find_node_idx(cur_paths[i], b) < 0) {
+                        next_paths.push_back(cur_paths[i]);
+                        next_abund.push_back(cur_abund[i]);
+                    }
+                }
+                for (int i = 0; i < Dp; ++i) {
+                    std::vector<int> active_js;
+                    for (int j = 0; j < Ds; ++j) if (M_hat[i][j] >= 0.10) active_js.push_back(j);
+                    if (active_js.empty()) {
+                        int best_j = static_cast<int>(std::max_element(M_hat[i].begin(), M_hat[i].end()) - M_hat[i].begin());
+                        active_js.push_back(best_j);
+                    }
+                    double sub_s = 0.0;
+                    for (int j : active_js) sub_s += M_hat[i][j];
+                    for (int j : active_js) {
+                        std::vector<int> comb = pres[i];
+                        comb.push_back(b);
+                        comb.insert(comb.end(), sufs[j].begin(), sufs[j].end());
+                        next_paths.push_back(std::move(comb));
+                        next_abund.push_back(tot_loc * (tot_pre[i] / tot_pre_sum) * (M_hat[i][j] / std::max(sub_s, 1e-12)));
+                    }
+                }
+                cur_paths = std::move(next_paths);
+                cur_abund = std::move(next_abund);
+                any_phased = true;
+            }
+            if (any_phased) {
+                sol.paths = std::move(cur_paths);
+                sol.abundances = std::move(cur_abund);
+                sol.unphased_bridges = std::move(still_unphased);
+                sol.cross_cell_phased = true;
+            }
+        }
+    }
+
+    if (!sol.paths.empty()) {
+        bool has_cells = false;
+        for (const auto& m : meus) if (m.cell_id != 0) { has_cells = true; break; }
+        if (has_cells) {
+            size_t P = sol.paths.size();
+            sol.cell_abundances.resize(P);
+            std::vector<double> zps(P, 1.0);
+            for (size_t j = 0; j < P; ++j) zps[j] = effective_path_length_3p(sol.paths[j], dag.lengths, dag.gamma_3p);
+            for (const auto& m : meus) {
+                if (m.cell_id == 0) continue;
+                double denom = 0.0;
+                std::vector<double> nums(P, 0.0);
+                for (size_t j = 0; j < P; ++j) {
+                    double ku = subpath_kernel_unnorm(m, sol.paths[j], dag.lengths, dag.gamma_3p, ref_span_bp);
+                    if (ku > 0.0) { nums[j] = sol.abundances[j] * (ku / zps[j]); denom += nums[j]; }
+                }
+                if (denom > 1e-15) {
+                    for (size_t j = 0; j < P; ++j) if (nums[j] > 0.0) sol.cell_abundances[j][m.cell_id] += m.weight * (nums[j] / denom);
+                }
+            }
+        }
+    }
+
+
     // Stitch sequences if de novo node sequences exist
     if (!dag.node_seqs.empty()) {
         sol.sequences.reserve(sol.paths.size());
@@ -1347,7 +1605,7 @@ static inline int base_to_2bit(char c) {
         case 'A': case 'a': return 0;
         case 'C': case 'c': return 1;
         case 'G': case 'g': return 2;
-        case 'T': case 't': return 3;
+        case 'T': case 't': case 'U': case 'u': return 3;
         default: return -1;
     }
 }
@@ -1389,12 +1647,47 @@ static inline std::string revcomp_str(const std::string& s) {
 }
 
 // Fast FASTQ / FASTQ.gz / FASTA reader using zlib
-static bool load_reads_file(const std::string& path, std::vector<std::string>& reads) {
-    gzFile fp = gzopen(path.c_str(), "rb");
-    if (!fp) return false;
-    gzbuffer(fp, 1 << 20);
-    std::vector<char> buf(1 << 20);
-    auto readline = [&](std::string& line) -> bool {
+static inline uint64_t revcomp_kmer(uint64_t km, int k) {
+    uint64_t rc = 0;
+    for (int i = 0; i < k; ++i) {
+        rc = (rc << 2) | (3ULL - (km & 3ULL));
+        km >>= 2;
+    }
+    return rc;
+}
+
+static inline uint64_t canonical_kmer(uint64_t km, int k) {
+    uint64_t rc = revcomp_kmer(km, k);
+    return (km < rc) ? km : rc;
+}
+
+class StreamingSeqReader {
+public:
+    gzFile fp = nullptr;
+    std::vector<char> buf;
+    bool is_fastq = false;
+    bool is_fasta = false;
+    std::string pending_hdr;
+    bool eof_flag = false;
+
+    bool open(const std::string& path) {
+        close();
+        fp = gzopen(path.c_str(), "rb");
+        if (!fp) return false;
+        gzbuffer(fp, 1 << 20);
+        buf.resize(1 << 20);
+        eof_flag = false;
+        std::string first;
+        if (!readline(first)) { eof_flag = true; return true; }
+        if (!first.empty() && first[0] == '@') { is_fastq = true; pending_hdr = std::move(first); }
+        else if (!first.empty() && first[0] == '>') { is_fasta = true; pending_hdr = std::move(first); }
+        else { eof_flag = true; }
+        return true;
+    }
+    void close() { if (fp) { gzclose(fp); fp = nullptr; } }
+    ~StreamingSeqReader() { close(); }
+
+    bool readline(std::string& line) {
         line.clear();
         while (true) {
             char* res = gzgets(fp, buf.data(), static_cast<int>(buf.size()));
@@ -1405,35 +1698,64 @@ static bool load_reads_file(const std::string& path, std::vector<std::string>& r
             line.append(res, len);
             if (eol) return true;
         }
-    };
+    }
 
-    std::string line;
-    if (!readline(line)) { gzclose(fp); return true; }
-    if (!line.empty() && line[0] == '@') {
-        // FASTQ
-        std::string seq, plus, qual;
-        while (true) {
-            if (!readline(seq)) break;
-            if (!readline(plus)) break;
-            if (!readline(qual)) break;
-            if (!seq.empty()) reads.push_back(std::move(seq));
-            if (!readline(line)) break;
-        }
-    } else if (!line.empty() && line[0] == '>') {
-        // FASTA
-        std::string cur;
-        while (readline(line)) {
-            if (!line.empty() && line[0] == '>') {
-                if (!cur.empty()) { reads.push_back(std::move(cur)); cur.clear(); }
-            } else {
-                cur.append(line);
+    size_t read_chunk(std::vector<std::string>& out, size_t max_n) {
+        out.clear();
+        if (eof_flag || !fp) return 0;
+        std::string line, seq, plus, qual;
+        if (is_fastq) {
+            while (out.size() < max_n) {
+                if (pending_hdr.empty() && !readline(pending_hdr)) { eof_flag = true; break; }
+                pending_hdr.clear();
+                if (!readline(seq)) { eof_flag = true; break; }
+                if (!readline(plus)) { eof_flag = true; break; }
+                if (!readline(qual)) { eof_flag = true; break; }
+                if (!seq.empty()) out.push_back(std::move(seq));
+            }
+        } else if (is_fasta) {
+            while (out.size() < max_n) {
+                if (pending_hdr.empty()) { eof_flag = true; break; }
+                seq.clear();
+                bool got_next = false;
+                while (readline(line)) {
+                    if (!line.empty() && line[0] == '>') { pending_hdr = std::move(line); got_next = true; break; }
+                    seq.append(line);
+                }
+                if (!got_next) { pending_hdr.clear(); eof_flag = true; }
+                if (!seq.empty()) out.push_back(std::move(seq));
             }
         }
-        if (!cur.empty()) reads.push_back(std::move(cur));
+        return out.size();
     }
-    gzclose(fp);
-    return true;
-}
+};
+
+struct HyperLogLog14 {
+    static constexpr int P = 14;
+    static constexpr size_t M = 1ULL << P;
+    std::array<uint8_t, M> regs{};
+
+    inline void add_hash(uint64_t h) {
+        size_t idx = h >> (64 - P);
+        uint64_t w = (h << P) | (1ULL << (P - 1));
+        uint8_t rho = static_cast<uint8_t>(__builtin_clzll(w) + 1);
+        if (rho > regs[idx]) regs[idx] = rho;
+    }
+
+    double estimate() const {
+        double sum = 0.0;
+        int zeros = 0;
+        for (size_t i = 0; i < M; ++i) {
+            sum += std::ldexp(1.0, -static_cast<int>(regs[i]));
+            if (regs[i] == 0) ++zeros;
+        }
+        double alpha = 0.7213 / (1.0 + 1.079 / static_cast<double>(M));
+        double est = alpha * static_cast<double>(M) * static_cast<double>(M) / sum;
+        if (est <= 2.5 * static_cast<double>(M) && zeros > 0)
+            est = static_cast<double>(M) * std::log(static_cast<double>(M) / static_cast<double>(zeros));
+        return est;
+    }
+};
 
 struct KmerEntry {
     uint64_t key = UINT64_MAX;
@@ -1474,17 +1796,11 @@ public:
     }
 
     KmerEntry& get_or_insert(uint64_t key) {
-        if ((count + 1) * 10 >= slots.size() * 7) {
-            rehash(slots.size() << 1);
-        }
+        if ((count + 1) * 10 >= slots.size() * 7) rehash(slots.size() << 1);
         size_t idx = splitmix64(key) & mask;
         while (true) {
             if (slots[idx].key == key) return slots[idx];
-            if (slots[idx].key == UINT64_MAX) {
-                slots[idx].key = key;
-                ++count;
-                return slots[idx];
-            }
+            if (slots[idx].key == UINT64_MAX) { slots[idx].key = key; ++count; return slots[idx]; }
             idx = (idx + 1) & mask;
         }
     }
@@ -1521,113 +1837,200 @@ static DeNovoStats run_denovo_pipeline(
     const std::vector<std::string>& r2_files,
     const std::string& out_fasta_path,
     int n_threads,
-    int stranded_mode  // 0 = unstranded (use both strands / deduplicate RC), 1 = forward stranded, 2 = RF stranded
+    int stranded_mode
 ) {
     DeNovoStats stats;
 #ifdef _OPENMP
     if (n_threads > 0) omp_set_num_threads(n_threads);
 #endif
-    std::vector<std::string> reads_r1, reads_r2;
-    for (const auto& f : r1_files) if (!load_reads_file(f, reads_r1)) { stats.status = -2; return stats; }
-    for (const auto& f : r2_files) if (!load_reads_file(f, reads_r2)) { stats.status = -2; return stats; }
-    if (!r2_files.empty() && reads_r1.size() != reads_r2.size()) { stats.status = -3; return stats; }
-    bool is_paired = (!reads_r2.empty() && reads_r2.size() == reads_r1.size());
+    if (r1_files.empty()) { stats.status = -2; return stats; }
+    bool is_paired = !r2_files.empty();
+    if (is_paired && r1_files.size() != r2_files.size()) { stats.status = -3; return stats; }
 
-    // Normalize read orientation for paired-end (RF/FR): if paired, orient R2 as RC(R2) so R1 and RC(R2) lie on same strand!
-    std::vector<std::string> all_reads;
-    all_reads.reserve(reads_r1.size() + reads_r2.size());
-    for (size_t i = 0; i < reads_r1.size(); ++i) {
-        if (stranded_mode == 2) {
-            all_reads.push_back(revcomp_str(reads_r1[i]));
-        } else {
-            all_reads.push_back(reads_r1[i]);
-        }
-    }
-    if (is_paired) {
-        for (size_t i = 0; i < reads_r2.size(); ++i) {
-            if (stranded_mode == 2) {
-                all_reads.push_back(reads_r2[i]);
-            } else {
-                all_reads.push_back(revcomp_str(reads_r2[i]));
+    constexpr size_t kChunkReads = 65536;
+    auto stream_all_chunks = [&](auto&& fn_chunk) -> int {
+        std::vector<std::string> c1, c2;
+        c1.reserve(kChunkReads);
+        c2.reserve(kChunkReads);
+        for (size_t fi = 0; fi < r1_files.size(); ++fi) {
+            StreamingSeqReader sr1, sr2;
+            if (!sr1.open(r1_files[fi])) return -2;
+            if (is_paired && !sr2.open(r2_files[fi])) return -2;
+            while (true) {
+                size_t n1 = sr1.read_chunk(c1, kChunkReads);
+                size_t n2 = is_paired ? sr2.read_chunk(c2, kChunkReads) : 0;
+                if (is_paired && n1 != n2) return -3;
+                if (n1 == 0) break;
+                if (stranded_mode == 2) {
+                    for (auto& s : c1) s = revcomp_str(s);
+                } else if (is_paired) {
+                    for (auto& s : c2) s = revcomp_str(s);
+                }
+                fn_chunk(c1, c2);
             }
         }
-    }
-    if (all_reads.empty()) return stats;
+        return 0;
+    };
 
-    // Dimensionless k derivation from total sequenced bases N_bp: k = ceil(log_4(N_bp / 1e-2))
-    uint64_t n_bp = 0;
-    std::vector<size_t> lens;
-    lens.reserve(std::min<size_t>(all_reads.size(), 10000));
-    for (size_t i = 0; i < all_reads.size(); ++i) {
-        n_bp += all_reads[i].size();
-        if (i < 10000) lens.push_back(all_reads[i].size());
-    }
-    std::sort(lens.begin(), lens.end());
-    size_t med_len = lens[lens.size() / 2];
+    // Pass 0 (O(1)-RAM Streaming Calibration): 14-bit HLL + 1/64-subsampled exact solid 21-mer sketch + reservoir read lengths
+    HyperLogLog14 hll_raw;
+    uint64_t n_bp = 0, n_reads_total = 0;
+    std::vector<size_t> len_res;
+    len_res.reserve(16384);
+    uint64_t rng_res = 0x9e3779b97f4a7c15ULL;
 
-    // Exact birthday-paradox collision bound: C(G_est, 2) * 4^-k <= 0.01 => k >= ceil(log_4(G_est^2 / 0.02))
-    // Estimate distinct expressed transcriptome size G_est ~ max(5e4, n_bp / 30)
-    double g_est = std::max(2.0e3, static_cast<double>(n_bp) / 20.0);
-    int k_dim = static_cast<int>(std::ceil(std::log((g_est * g_est) / 0.02) / std::log(4.0)));
+    constexpr size_t SUB_BITS = 25;
+    constexpr size_t SUB_MASK = (1ULL << SUB_BITS) - 1ULL;
+    std::vector<uint8_t> sub_sketch(1ULL << (SUB_BITS - 2), 0);
+    uint64_t sub_solid_distinct = 0, sub_obs_total = 0, sub_obs_solid = 0;
+    constexpr int K_SKETCH = 21;
+    constexpr uint64_t KM_SKETCH_MASK = (1ULL << (2 * K_SKETCH)) - 1ULL;
+
+    auto scan_pass0 = [&](const std::string& r) {
+        ++n_reads_total;
+        n_bp += r.size();
+        if (len_res.size() < 16384) {
+            len_res.push_back(r.size());
+        } else {
+            rng_res = rng_res * 6364136223846793005ULL + 1442695040888963407ULL;
+            uint64_t j = rng_res % n_reads_total;
+            if (j < 16384) len_res[static_cast<size_t>(j)] = r.size();
+        }
+        uint64_t km = 0;
+        int valid = 0;
+        for (char c : r) {
+            int b = base_to_2bit(c);
+            if (b < 0) { valid = 0; km = 0; continue; }
+            km = ((km << 2) | static_cast<uint64_t>(b)) & KM_SKETCH_MASK;
+            if (++valid >= K_SKETCH) {
+                uint64_t ck = canonical_kmer(km, K_SKETCH);
+                uint64_t h = splitmix64(ck);
+                hll_raw.add_hash(h);
+                if ((h & 63ULL) == 0ULL) {
+                    ++sub_obs_total;
+                    uint64_t s1 = (h >> 6) & SUB_MASK;
+                    uint64_t s2 = splitmix64(ck ^ 0x517cc1b727220a95ULL) & SUB_MASK;
+                    uint8_t c1v = (sub_sketch[s1 >> 2] >> ((s1 & 3) * 2)) & 3;
+                    uint8_t c2v = (sub_sketch[s2 >> 2] >> ((s2 & 3) * 2)) & 3;
+                    uint8_t mn_before = std::min(c1v, c2v);
+                    if (c1v < 3) sub_sketch[s1 >> 2] = static_cast<uint8_t>((sub_sketch[s1 >> 2] & ~(3 << ((s1 & 3) * 2))) | ((c1v + 1) << ((s1 & 3) * 2)));
+                    if (c2v < 3) sub_sketch[s2 >> 2] = static_cast<uint8_t>((sub_sketch[s2 >> 2] & ~(3 << ((s2 & 3) * 2))) | ((c2v + 1) << ((s2 & 3) * 2)));
+                    if (mn_before == 1) ++sub_solid_distinct;
+                    if (mn_before >= 1) ++sub_obs_solid;
+                }
+            }
+        }
+    };
+
+    int rc0 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+        for (const auto& s : c1) scan_pass0(s);
+        for (const auto& s : c2) scan_pass0(s);
+    });
+    if (rc0 != 0) { stats.status = rc0; return stats; }
+    if (n_reads_total == 0 || len_res.empty()) return stats;
+    sub_sketch.clear();
+    sub_sketch.shrink_to_fit();
+
+    std::sort(len_res.begin(), len_res.end());
+    size_t med_len = len_res[len_res.size() / 2];
+    double d_raw = std::max(1000.0, hll_raw.estimate());
+    double g_solid = std::max(2000.0, static_cast<double>(sub_solid_distinct) * 64.0);
+
+    // Guard: refuse noisy (>5% per-base error) raw long-read de novo cleanly
+    if (med_len >= 500 && sub_obs_total >= 500) {
+        double p_solid_21 = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_obs_total);
+        double eps_p0 = 1.0 - std::pow(std::max(p_solid_21, 1e-6), 1.0 / static_cast<double>(K_SKETCH));
+        if (eps_p0 > 0.05) {
+            stats.eps_hat = eps_p0;
+            stats.status = -7;
+            return stats;
+        }
+    }
+
+    // Depth-invariant k derived from solid k-mer cardinality G_solid 
+    double g_ds = 2.0 * g_solid;
+    int k_dim = static_cast<int>(std::ceil(std::log((g_ds * g_ds) / 0.001) / std::log(4.0)));
     int k = std::max(19, std::min(31, k_dim));
     k = std::min(k, std::max(15, static_cast<int>(med_len / 3)));
     if ((k & 1) == 0) --k;
     stats.k_used = k;
 
     const uint64_t k_mask = (k == 32) ? UINT64_MAX : ((1ULL << (2 * k)) - 1ULL);
-
-    // If unstranded, also index reverse complements so opposite-strand reads unite cleanly;
-    // later deduplicate reverse-complement transcripts cleanly!
     bool add_rc = (stranded_mode == 0);
 
-    // Compact 2-bit Counting Bloom Filter (64 MB = 2^28 2-bit counters) when N_bp >= 5M to shed 1x sequencing-error k-mers cleanly!
+    // Pass 1 : Data-Sized Canonical 2-Bit Counting Bloom Filter (1 MB up to 4 GB -> zero saturation at 500M reads!)
     bool use_bloom = (n_bp >= 5000000ULL);
-    const size_t BLOOM_BITS = 28;
-    const size_t BLOOM_MASK = (1ULL << BLOOM_BITS) - 1ULL;
+    size_t bloom_bits = 22;
+    if (use_bloom) {
+        double target_slots = std::max(static_cast<double>(1ULL << 25), 32.0 * d_raw);
+        while (bloom_bits < 34 && static_cast<double>(1ULL << bloom_bits) < target_slots) ++bloom_bits;
+    }
+    const size_t bloom_mask = (1ULL << bloom_bits) - 1ULL;
     std::vector<uint8_t> bloom;
     if (use_bloom) {
-        bloom.assign(1ULL << (BLOOM_BITS - 2), 0);
-        auto bloom_inc = [&](uint64_t km) {
-            uint64_t h1 = splitmix64(km);
-            uint64_t h2 = splitmix64(km ^ 0x517cc1b727220a95ULL);
-            for (uint64_t h : {h1 & BLOOM_MASK, h2 & BLOOM_MASK}) {
-                size_t byte_i = h >> 2;
-                int shift = static_cast<int>((h & 3) * 2);
-                uint8_t cur = (bloom[byte_i] >> shift) & 3;
-                if (cur < 3) bloom[byte_i] = static_cast<uint8_t>((bloom[byte_i] & ~(3 << shift)) | ((cur + 1) << shift));
-            }
-        };
-        auto scan_bloom = [&](const std::string& r) {
-            uint64_t km = 0;
-            int valid = 0;
-            for (char c : r) {
-                int b = base_to_2bit(c);
-                if (b < 0) { valid = 0; km = 0; continue; }
-                km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-                if (++valid >= k) bloom_inc(km);
-            }
-        };
-        for (const auto& r : all_reads) {
-            scan_bloom(r);
-            if (add_rc) scan_bloom(revcomp_str(r));
-        }
+        bloom.assign(1ULL << (bloom_bits - 2), 0);
+        int max_t = 1;
+#ifdef _OPENMP
+        max_t = std::max(1, omp_get_max_threads());
+#endif
+        int rc1 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+            auto process_vec = [&](const std::vector<std::string>& vec) {
+                if (vec.empty()) return;
+                std::vector<std::vector<uint64_t>> tl_h(max_t);
+#pragma omp parallel
+                {
+                    int tid = 0;
+#ifdef _OPENMP
+                    tid = omp_get_thread_num();
+#endif
+                    auto& out_h = tl_h[tid];
+#pragma omp for schedule(static)
+                    for (size_t i = 0; i < vec.size(); ++i) {
+                        const auto& r = vec[i];
+                        uint64_t km = 0; int valid = 0;
+                        for (char c : r) {
+                            int b = base_to_2bit(c);
+                            if (b < 0) { valid = 0; km = 0; continue; }
+                            km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
+                            if (++valid >= k) {
+                                uint64_t ckm = canonical_kmer(km, k);
+                                out_h.push_back(splitmix64(ckm) & bloom_mask);
+                                out_h.push_back(splitmix64(ckm ^ 0x517cc1b727220a95ULL) & bloom_mask);
+                            }
+                        }
+                    }
+                }
+                for (const auto& hv : tl_h) {
+                    for (uint64_t h : hv) {
+                        size_t byte_i = h >> 2;
+                        int shift = static_cast<int>((h & 3) * 2);
+                        uint8_t cur = (bloom[byte_i] >> shift) & 3;
+                        if (cur < 3) bloom[byte_i] = static_cast<uint8_t>((bloom[byte_i] & ~(3 << shift)) | ((cur + 1) << shift));
+                    }
+                }
+            };
+            process_vec(c1);
+            process_vec(c2);
+        });
+        if (rc1 != 0) { stats.status = rc1; return stats; }
     }
     auto bloom_solid = [&](uint64_t km) -> bool {
         if (!use_bloom) return true;
-        uint64_t h1 = splitmix64(km) & BLOOM_MASK;
-        uint64_t h2 = splitmix64(km ^ 0x517cc1b727220a95ULL) & BLOOM_MASK;
-        uint8_t c1 = (bloom[h1 >> 2] >> ((h1 & 3) * 2)) & 3;
-        uint8_t c2 = (bloom[h2 >> 2] >> ((h2 & 3) * 2)) & 3;
-        return (c1 >= 2 && c2 >= 2);
+        uint64_t ckm = canonical_kmer(km, k);
+        uint64_t h1 = splitmix64(ckm) & bloom_mask;
+        uint64_t h2 = splitmix64(ckm ^ 0x517cc1b727220a95ULL) & bloom_mask;
+        uint8_t c1v = (bloom[h1 >> 2] >> ((h1 & 3) * 2)) & 3;
+        uint8_t c2v = (bloom[h2 >> 2] >> ((h2 & 3) * 2)) & 3;
+        return (c1v >= 2 && c2v >= 2);
     };
 
-    // Pass 2: Build exact FlatKmerTable of solid k-mers and their 4-way transitions
-    FlatKmerTable table(use_bloom ? (1ULL << 20) : (1ULL << 16));
+    // Pass 2: Stream solid k-mers & transitions into FlatKmerTable with saturating uint32_t counters
+    size_t init_cap = use_bloom ? std::max<size_t>(1ULL << 18, static_cast<size_t>(g_solid * 2.5)) : (1ULL << 16);
+    FlatKmerTable table(init_cap);
     uint64_t n_kmer_total_obs = 0, n_kmer_solid_obs = 0;
     auto insert_read = [&](const std::string& r) {
-        uint64_t km = 0;
+        uint64_t km = 0, prev_km = 0;
         int valid = 0;
-        uint64_t prev_km = 0;
         bool has_prev = false;
         for (size_t i = 0; i < r.size(); ++i) {
             int b = base_to_2bit(r[i]);
@@ -1640,96 +2043,87 @@ static DeNovoStats run_denovo_pipeline(
                 if (solid_cur) {
                     ++n_kmer_solid_obs;
                     auto& e = table.get_or_insert(km);
-                    ++e.total;
-
+                    if (e.total < UINT32_MAX) ++e.total;
                 }
                 if (has_prev && solid_cur) {
                     auto& ep = table.get_or_insert(prev_km);
-                    ++ep.out_cnt[b];
+                    if (ep.out_cnt[b] < UINT32_MAX) ++ep.out_cnt[b];
                 }
                 prev_km = km;
                 has_prev = solid_cur;
             }
         }
     };
-    for (const auto& r : all_reads) {
-        insert_read(r);
-        if (add_rc) insert_read(revcomp_str(r));
-    }
+    int rc2 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+        for (const auto& r : c1) { insert_read(r); if (add_rc) insert_read(revcomp_str(r)); }
+        for (const auto& r : c2) { insert_read(r); if (add_rc) insert_read(revcomp_str(r)); }
+    });
+    if (rc2 != 0) { stats.status = rc2; return stats; }
     bloom.clear();
     bloom.shrink_to_fit();
 
-    // Self-estimate empirical per-base sequencing error rate eps_hat directly from high-depth k-mer forks
-    double err_num = 0.0, err_den = 0.0;
+    uint64_t err_num = 0, err_den = 0;
     for (const auto& e : table.slots) {
         if (e.key == UINT64_MAX || e.total < 20) continue;
-        uint32_t mx = 0, sum_o = 0;
-        for (int b = 0; b < 4; ++b) {
-            if (e.out_cnt[b] > mx) mx = e.out_cnt[b];
-            sum_o += e.out_cnt[b];
-        }
-        uint32_t minor = sum_o - mx;
-        // Count small minor tails (< 10% of parent) as error-channel signal
-        if (sum_o >= 20 && minor > 0 && minor * 10 < sum_o) {
-            err_num += static_cast<double>(minor);
-            err_den += static_cast<double>(sum_o);
-        } else if (sum_o >= 20 && minor == 0) {
-            err_den += static_cast<double>(sum_o);
+        uint32_t mx = 0, sm = 0;
+        for (int b = 0; b < 4; ++b) { mx = std::max(mx, e.out_cnt[b]); sm += e.out_cnt[b]; }
+        if (sm >= 20) {
+            err_den += sm;
+            for (int b = 0; b < 4; ++b) if (e.out_cnt[b] < mx && e.out_cnt[b] * 10 < sm) err_num += e.out_cnt[b];
         }
     }
-    double eps_hat = (err_den >= 500.0) ? std::max(0.002, std::min(0.10, err_num / err_den)) : 0.005;
-    if (use_bloom && n_kmer_total_obs >= 10000ULL && n_kmer_solid_obs > 0ULL && n_kmer_solid_obs < n_kmer_total_obs) {
+    double eps_hat = (err_den >= 500) ? std::max(0.002, std::min(0.10, static_cast<double>(err_num) / static_cast<double>(err_den))) : 0.005;
+    if (use_bloom && n_kmer_total_obs >= 10000 && n_kmer_solid_obs < n_kmer_total_obs) {
         double p_solid = static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_kmer_total_obs);
         double eps_spec = 1.0 - std::pow(std::max(p_solid, 1e-6), 1.0 / static_cast<double>(k));
-        if (eps_spec > eps_hat) {
-            eps_hat = std::max(0.002, std::min(0.10, eps_spec));
-        }
+        eps_hat = std::max(eps_hat, std::max(0.002, std::min(0.10, eps_spec)));
     }
     stats.eps_hat = eps_hat;
 
-    // Pass 3: Scale-Invariant Local Channel-MDL Pruning of (k+1)-mer Transitions
-    size_t n_forks = 0;
+    int n_branch_tests = 0;
     for (const auto& e : table.slots) {
         if (e.key == UINT64_MAX) continue;
         int deg = 0;
         for (int b = 0; b < 4; ++b) if (e.out_cnt[b] >= 2) ++deg;
-        if (deg > 1) ++n_forks;
+        if (deg >= 2) ++n_branch_tests;
     }
-    int n_tests = static_cast<int>(std::max<size_t>(n_forks, 1));
+    n_branch_tests = std::max(n_branch_tests, 1);
 
-    // Store surviving transitions directly in flat KmerEntry (ZERO extra hash maps, 4x less RAM, 10x faster!)
     for (auto& e : table.slots) {
         if (e.key == UINT64_MAX) continue;
-        uint32_t sum_o = e.out_cnt[0] + e.out_cnt[1] + e.out_cnt[2] + e.out_cnt[3];
-        if (sum_o < 2) continue;
-        std::array<int, 4> ord = {0, 1, 2, 3};
-        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return e.out_cnt[a] > e.out_cnt[b]; });
-        int top_b = ord[0];
-        if (e.out_cnt[top_b] < 2) continue;
-
-        auto accept_edge = [&](int b) {
-            uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
-            auto* en = table.find_mut(nxt);
-            if (!en) return;
-            int first_b = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
-            e.out_mask |= static_cast<uint8_t>(1 << b);
-            en->in_mask |= static_cast<uint8_t>(1 << first_b);
-        };
-        accept_edge(top_b);
-        for (int i = 1; i < 4; ++i) {
-            int b = ord[i];
+        uint32_t sm = 0, top_c = 0;
+        int top_b = -1;
+        for (int b = 0; b < 4; ++b) {
+            if (e.out_cnt[b] >= 2) { sm += e.out_cnt[b]; if (e.out_cnt[b] > top_c) { top_c = e.out_cnt[b]; top_b = b; } }
+        }
+        if (top_b < 0 || sm < 2) continue;
+        uint8_t om = 0;
+        for (int b = 0; b < 4; ++b) {
             if (e.out_cnt[b] < 2) continue;
-            if (local_channel_mdl_branch_test(
+            uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
+            const auto* en = table.find(nxt);
+            if (!en || en->total < 2) continue;
+            if (b == top_b || local_channel_mdl_branch_test(
                     static_cast<double>(e.out_cnt[b]), static_cast<double>(e.out_cnt[top_b] + e.out_cnt[b]),
-                    eps_hat, 0.05, 4, n_tests)) {
-                accept_edge(b);
+                    eps_hat, 0.05, 4, n_branch_tests)) {
+                om |= static_cast<uint8_t>(1 << b);
+            }
+        }
+        e.out_mask = om;
+    }
+
+    for (const auto& e : table.slots) {
+        if (e.key == UINT64_MAX || e.out_mask == 0) continue;
+        int first_b = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
+        for (int b = 0; b < 4; ++b) {
+            if (e.out_mask & (1 << b)) {
+                uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
+                auto* en = table.find_mut(nxt);
+                if (en) en->in_mask |= static_cast<uint8_t>(1 << first_b);
             }
         }
     }
 
-    // Symmetric incoming-branch local channel-MDL pruning:
-    // Outgoing pruning cuts `main -> err_1`, and symmetric incoming pruning cuts `err_k -> main`,
-    // preventing 2-read error bubbles at high depth from splitting main transcripts at their merge k-mer!
     {
         std::unordered_map<uint64_t, std::array<uint32_t, 4>> in_cnt_map;
         for (const auto& e : table.slots) {
@@ -1739,247 +2133,193 @@ static DeNovoStats run_denovo_pipeline(
                 if (!(e.out_mask & (1 << b))) continue;
                 uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
                 const auto* en = table.find(nxt);
-                if (en && (en->in_mask & (en->in_mask - 1))) {
-                    // Only track nodes with in_degree >= 2 (O(branching nodes), tiny memory!)
-                    in_cnt_map[nxt][first_b] = e.out_cnt[b];
-                }
+                if (en && (en->in_mask & (en->in_mask - 1))) in_cnt_map[nxt][first_b] += e.out_cnt[b];
             }
         }
-        for (const auto& kv : in_cnt_map) {
-            uint64_t v_km = kv.first;
-            const auto& ic = kv.second;
-            std::array<int, 4> ord = {0, 1, 2, 3};
-            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return ic[a] > ic[b]; });
-            uint32_t top_in = ic[ord[0]];
-            if (top_in < 2) continue;
-            auto* ev = table.find_mut(v_km);
-            if (!ev) continue;
-            int last_b = static_cast<int>(v_km & 3ULL);
-            for (int i = 1; i < 4; ++i) {
-                int fb = ord[i];
-                if (ic[fb] == 0) continue;
-                bool keep_in = local_channel_mdl_branch_test(
-                    static_cast<double>(ic[fb]), static_cast<double>(top_in + ic[fb]),
-                    eps_hat, 0.05, 4, n_tests);
-                if (!keep_in) {
-                    ev->in_mask &= static_cast<uint8_t>(~(1 << fb));
-                    uint64_t prev_km = (static_cast<uint64_t>(fb) << (2 * (k - 1))) | (v_km >> 2);
-                    if (auto* ep = table.find_mut(prev_km)) {
-                        ep->out_mask &= static_cast<uint8_t>(~(1 << last_b));
-                    }
+        for (auto& e : table.slots) {
+            if (e.key == UINT64_MAX || e.out_mask == 0) continue;
+            int fb = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
+            for (int b = 0; b < 4; ++b) {
+                if (!(e.out_mask & (1 << b))) continue;
+                uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
+                auto it = in_cnt_map.find(nxt);
+                if (it == in_cnt_map.end()) continue;
+                const auto& ic = it->second;
+                uint32_t top_in = 0;
+                for (int j = 0; j < 4; ++j) top_in = std::max(top_in, ic[j]);
+                if (ic[fb] < top_in && !local_channel_mdl_branch_test(
+                        static_cast<double>(ic[fb]), static_cast<double>(top_in + ic[fb]),
+                        eps_hat, 0.05, 4, n_branch_tests)) {
+                    e.out_mask &= static_cast<uint8_t>(~(1 << b));
+                    auto* en = table.find_mut(nxt);
+                    if (en) en->in_mask &= static_cast<uint8_t>(~(1 << fb));
                 }
             }
         }
     }
 
     auto popcnt4 = [](uint8_t m) -> int {
-        static constexpr int lut[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
+        static const int lut[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
         return lut[m & 15];
     };
-    auto is_branch_entry = [&](const KmerEntry* ep) -> bool {
-        if (!ep) return true;
-        return (popcnt4(ep->in_mask) != 1 || popcnt4(ep->out_mask) != 1);
+    auto kmer_to_str = [&](uint64_t km) -> std::string {
+        std::string s(k, 'A');
+        static const char dec[4] = {'A', 'C', 'G', 'T'};
+        for (int i = k - 1; i >= 0; --i) { s[i] = dec[km & 3ULL]; km >>= 2; }
+        return s;
     };
 
-    // Pass 4: Compact Maximal Non-Branching Paths into Unitigs (100% flat in-place on FlatKmerTable!)
     std::vector<std::string> unitig_seqs;
     std::vector<uint64_t> unitig_start_km, unitig_end_km;
 
-    auto trace_unitig = [&](KmerEntry* start_ep, int b0) {
+    auto trace_unitig = [&](uint64_t start_km, int b_first) {
+        auto* es = table.find_mut(start_km);
+        if (!es || (es->vis_mask & (1 << b_first))) return;
         int uid = static_cast<int>(unitig_seqs.size());
-        uint64_t start_km = start_ep->key;
-        std::string seq = decode_kmer(start_km, k);
-        KmerEntry* cur_ep = start_ep;
+        std::string seq = kmer_to_str(start_km);
+        static const char dec[4] = {'A', 'C', 'G', 'T'};
         uint64_t cur = start_km;
-        int b = b0;
+        int b = b_first;
         while (true) {
-            cur_ep->vis_mask |= static_cast<uint8_t>(1 << b);
-            cur_ep->trans_uid[b] = uid;
-            seq.push_back(bit2_to_base(b));
+            auto* ec = table.find_mut(cur);
+            if (!ec || (ec->vis_mask & (1 << b))) break;
+            ec->vis_mask |= static_cast<uint8_t>(1 << b);
+            ec->trans_uid[b] = uid;
+            seq.push_back(dec[b]);
             uint64_t nxt = ((cur << 2) | static_cast<uint64_t>(b)) & k_mask;
-            KmerEntry* nxt_ep = table.find_mut(nxt);
-            if (!nxt_ep || is_branch_entry(nxt_ep) || nxt_ep->out_mask == 0) {
-                cur = nxt;
-                break;
-            }
-            int nb = 0;
-            while (nb < 4 && !(nxt_ep->out_mask & (1 << nb))) ++nb;
-            if (nxt_ep->vis_mask & (1 << nb)) {
-                cur = nxt;
-                break;
-            }
-            cur = nxt;
-            cur_ep = nxt_ep;
-            b = nb;
+            const auto* en = table.find(nxt);
+            if (!en) { cur = nxt; break; }
+            if (popcnt4(en->in_mask) == 1 && popcnt4(en->out_mask) == 1) {
+                int nb = 0;
+                while (nb < 4 && !(en->out_mask & (1 << nb))) ++nb;
+                cur = nxt; b = nb;
+                if (cur == start_km && b == b_first) break;
+            } else { cur = nxt; break; }
         }
         unitig_seqs.push_back(std::move(seq));
         unitig_start_km.push_back(start_km);
         unitig_end_km.push_back(cur);
     };
 
-    for (auto& e : table.slots) {
-        if (e.key == UINT64_MAX || e.out_mask == 0 || !is_branch_entry(&e)) continue;
-        for (int b = 0; b < 4; ++b) {
-            if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) {
-                trace_unitig(&e, b);
-            }
+    for (size_t i = 0; i < table.slots.size(); ++i) {
+        const auto& e = table.slots[i];
+        if (e.key == UINT64_MAX || e.out_mask == 0) continue;
+        if (!(popcnt4(e.in_mask) == 1 && popcnt4(e.out_mask) == 1)) {
+            for (int b = 0; b < 4; ++b)
+                if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
         }
     }
-    for (auto& e : table.slots) {
+    for (size_t i = 0; i < table.slots.size(); ++i) {
+        const auto& e = table.slots[i];
         if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-        for (int b = 0; b < 4; ++b) {
-            if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) {
-                trace_unitig(&e, b);
-            }
-        }
+        for (int b = 0; b < 4; ++b)
+            if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
     }
 
     int n_u = static_cast<int>(unitig_seqs.size());
     stats.n_unitigs = n_u;
-    if (n_u == 0) {
-        std::ofstream ofs(out_fasta_path);
-        return stats;
-    }
+    if (n_u == 0) { std::ofstream ofs(out_fasta_path); return stats; }
 
-    // Build unitig adjacency + Union-Find connected components (independent loci!)
-    std::unordered_map<uint64_t, std::vector<int>> start_km_map;
-    start_km_map.reserve(n_u);
-    for (int u = 0; u < n_u; ++u) start_km_map[unitig_start_km[u]].push_back(u);
+    std::unordered_map<uint64_t, std::vector<int>> starts_at;
+    starts_at.reserve(static_cast<size_t>(n_u) * 2);
+    for (int u = 0; u < n_u; ++u) starts_at[unitig_start_km[u]].push_back(u);
 
     std::vector<std::vector<int>> u_adj(n_u);
-    std::vector<int> uf_parent(n_u);
-    std::iota(uf_parent.begin(), uf_parent.end(), 0);
-    auto uf_find = [&](int x) {
-        while (uf_parent[x] != x) { uf_parent[x] = uf_parent[uf_parent[x]]; x = uf_parent[x]; }
-        return x;
-    };
-    auto uf_union = [&](int a, int b) {
-        a = uf_find(a); b = uf_find(b);
-        if (a != b) uf_parent[b] = a;
-    };
-
+    std::vector<int> uf(n_u);
+    std::iota(uf.begin(), uf.end(), 0);
+    auto uf_find = [&](int x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
+    auto uf_union = [&](int a, int b) { a = uf_find(a); b = uf_find(b); if (a != b) uf[a] = b; };
     for (int u = 0; u < n_u; ++u) {
-        auto it = start_km_map.find(unitig_end_km[u]);
-        if (it != start_km_map.end()) {
-            for (int v : it->second) {
-                if (v != u) {
-                    u_adj[u].push_back(v);
-                    uf_union(u, v);
-                }
-            }
+        auto it = starts_at.find(unitig_end_km[u]);
+        if (it != starts_at.end()) {
+            for (int v : it->second) if (v != u) { u_adj[u].push_back(v); uf_union(u, v); }
         }
     }
 
-    // Read-Anchored 1x Gap Bridge Contraction:
-    // When a 1x coverage dip splits a linear transcript into dead-end sink u1 (out_deg==0) and dead-end source u2 (in_deg==0)
-    // and an actual read (or >= 2 paired-end mates with exact suffix-prefix overlap >= 13 bp) unambiguously bridges u1 -> u2,
-    // contract u1 + bridge + u2 directly into one continuous linear unitig!
+    // Streamed Read-Anchored Gap Bridge Contraction (>= 2 independent reads)
     {
-        int n_u0 = static_cast<int>(unitig_seqs.size());
+        int n_u0 = n_u;
         std::vector<int> u_in_deg(n_u0, 0), u_out_deg(n_u0, 0);
         for (int u = 0; u < n_u0; ++u) {
             u_out_deg[u] = static_cast<int>(u_adj[u].size());
-            for (int v : u_adj[u]) ++u_in_deg[v];
+            for (int v : u_adj[u]) if (v < n_u0) ++u_in_deg[v];
         }
-        struct GapBridge { int cnt = 0; std::string seq; };
-        std::map<std::pair<int, int>, GapBridge> gap_bridges;
+        struct BridgeRec { int cnt = 0; std::string seq; };
+        std::map<std::pair<int, int>, BridgeRec> gap_bridges;
+        std::map<std::pair<int, int>, int> pe_links;
         auto scan_gap_read = [&](const std::string& r) {
             if (static_cast<int>(r.size()) < k + 2) return;
-            uint64_t km = 0;
-            int valid = 0;
-            int last_uid = -1;
-            size_t last_pos = 0;
+            uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1;
             for (size_t i = 0; i < r.size(); ++i) {
                 int b = base_to_2bit(r[i]);
-                if (b < 0) { valid = 0; km = 0; last_uid = -1; continue; }
+                if (b < 0) { valid = 0; km = 0; last_u = -1; continue; }
                 if (valid >= k) {
-                    const KmerEntry* ep = table.find(km);
-                    int uid = (ep ? ep->trans_uid[b] : -1);
-                    if (uid >= 0) {
-                        if (last_uid >= 0 && last_uid != uid && u_out_deg[last_uid] == 0 && u_in_deg[uid] == 0) {
-                            size_t gap_len = i - last_pos;
-                            if (gap_len >= 2 && gap_len <= static_cast<size_t>(k + 45)) {
-                                size_t s_start = (last_pos >= static_cast<size_t>(k)) ? (last_pos - k + 1) : 0;
-                                size_t s_end = std::min(r.size(), i);
-                                if (s_end > s_start + static_cast<size_t>(k)) {
-                                    auto& gb = gap_bridges[{last_uid, uid}];
-                                    gb.cnt += 1;
-                                    if (gb.seq.empty()) gb.seq = r.substr(s_start, s_end - s_start);
+                    const auto* e = table.find(km);
+                    if (e && e->trans_uid[b] >= 0) {
+                        int uid = e->trans_uid[b], cur_pos = static_cast<int>(i);
+                        if (last_u >= 0 && uid != last_u && u_out_deg[last_u] == 0 && u_in_deg[uid] == 0) {
+                            int gap = cur_pos - last_pos;
+                            if (gap >= 2 && gap <= k + 45) {
+                                int s_pos = last_pos - k;
+                                if (s_pos >= 0 && cur_pos <= static_cast<int>(r.size())) {
+                                    auto& br = gap_bridges[{last_u, uid}];
+                                    br.cnt += 1;
+                                    if (br.seq.empty()) br.seq = r.substr(s_pos, cur_pos - s_pos);
                                 }
                             }
                         }
-                        last_uid = uid;
-                        last_pos = i;
+                        last_u = uid; last_pos = cur_pos;
                     }
                 }
                 km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
                 ++valid;
             }
         };
-        for (const auto& r : all_reads) {
-            scan_gap_read(r);
-            if (add_rc) scan_gap_read(revcomp_str(r));
-        }
-
-        // Also collect paired-end mate-backed exact overlap bridges (ov in [13..k-1], >= 2 pairs)
-        if (is_paired) {
-            std::map<std::pair<int, int>, int> pe_links;
-            auto uid_edge = [&](const std::string& r, bool take_last) -> int {
-                if (static_cast<int>(r.size()) < k + 1) return -1;
-                uint64_t km = 0; int valid = 0; int found = -1;
-                for (size_t i = 0; i < r.size(); ++i) {
-                    int b = base_to_2bit(r[i]);
-                    if (b < 0) { valid = 0; km = 0; continue; }
-                    if (valid >= k) {
-                        const KmerEntry* ep = table.find(km);
-                        if (ep && ep->trans_uid[b] >= 0) {
-                            found = ep->trans_uid[b];
-                            if (!take_last) return found;
-                        }
-                    }
-                    km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-                    ++valid;
+        auto uid_edge = [&](const std::string& r, bool want_last) -> int {
+            uint64_t km = 0; int valid = 0, found = -1;
+            for (size_t i = 0; i < r.size(); ++i) {
+                int b = base_to_2bit(r[i]);
+                if (b < 0) { valid = 0; km = 0; continue; }
+                if (valid >= k) {
+                    const auto* e = table.find(km);
+                    if (e && e->trans_uid[b] >= 0) { found = e->trans_uid[b]; if (!want_last) return found; }
                 }
-                return found;
-            };
-            size_t np = reads_r1.size();
-            for (size_t idx = 0; idx < np; ++idx) {
-                int u1 = uid_edge(all_reads[idx], true);
-                int u2 = uid_edge(all_reads[idx + np], false);
-                if (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0) {
-                    pe_links[{u1, u2}] += 1;
-                }
+                km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
+                ++valid;
             }
-            for (const auto& kv : pe_links) {
-                int u1 = kv.first.first, u2 = kv.first.second;
-                if (kv.second >= 2 && !gap_bridges.count({u1, u2})) {
-                    const std::string& s1 = unitig_seqs[u1];
-                    const std::string& s2 = unitig_seqs[u2];
-                    int max_ov = std::min<int>(k - 1, static_cast<int>(std::min(s1.size(), s2.size())) - 1);
-                    for (int ov = max_ov; ov >= 13; --ov) {
-                        if (s1.compare(s1.size() - ov, ov, s2, 0, ov) == 0 &&
-                            static_cast<int>(s1.size()) >= k && static_cast<int>(s2.size()) >= k) {
-                            gap_bridges[{u1, u2}] = {kv.second, s1.substr(s1.size() - k) + s2.substr(ov, k - ov)};
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Unambiguous 1-to-1 dead-end chain contraction
-        std::unordered_map<int, int> out_hits, in_hits;
-        for (const auto& kv : gap_bridges) {
-            if (kv.second.cnt >= 2 && !kv.second.seq.empty()) {
-                out_hits[kv.first.first]++;
-                in_hits[kv.first.second]++;
-            }
-        }
-        std::vector<int> merged_into(n_u0, -1);
-        auto resolve_u = [&](int u) -> int {
-            while (merged_into[u] >= 0) u = merged_into[u];
-            return u;
+            return found;
         };
+        int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+            for (const auto& s : c1) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
+            for (const auto& s : c2) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
+            if (is_paired) {
+                for (size_t i = 0; i < c1.size(); ++i) {
+                    int u1 = uid_edge(c1[i], true), u2 = uid_edge(c2[i], false);
+                    if (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0) pe_links[{u1, u2}] += 1;
+                }
+            }
+        });
+        if (rc_g != 0) { stats.status = rc_g; return stats; }
+        for (const auto& kv : pe_links) {
+            int u1 = kv.first.first, u2 = kv.first.second;
+            if (kv.second >= 2 && !gap_bridges.count({u1, u2})) {
+                const std::string& s1 = unitig_seqs[u1];
+                const std::string& s2 = unitig_seqs[u2];
+                int max_ov = std::min<int>(k - 1, static_cast<int>(std::min(s1.size(), s2.size())) - 1);
+                for (int ov = max_ov; ov >= 13; --ov) {
+                    if (s1.compare(s1.size() - ov, ov, s2, 0, ov) == 0 &&
+                        static_cast<int>(s1.size()) >= k && static_cast<int>(s2.size()) >= k) {
+                        gap_bridges[{u1, u2}] = {kv.second, s1.substr(s1.size() - k) + s2.substr(ov, k - ov)};
+                        break;
+                    }
+                }
+            }
+        }
+        std::unordered_map<int, int> out_hits, in_hits;
+        for (const auto& kv : gap_bridges)
+            if (kv.second.cnt >= 2 && !kv.second.seq.empty()) { out_hits[kv.first.first]++; in_hits[kv.first.second]++; }
+        std::vector<int> merged_into(n_u0, -1);
+        auto resolve_u = [&](int u) -> int { while (merged_into[u] >= 0) u = merged_into[u]; return u; };
         bool any_merged = false;
         for (const auto& kv : gap_bridges) {
             int raw_u1 = kv.first.first, raw_u2 = kv.first.second;
@@ -1993,7 +2333,6 @@ static DeNovoStats run_denovo_pipeline(
                 static_cast<int>(br.size()) >= k &&
                 s1.compare(s1.size() - k, k, br, 0, k) == 0 &&
                 br.compare(br.size() - k, k, s2, 0, k) == 0) {
-                // Direct linear sequence concatenation: s1 + br[k:] + s2[k:]
                 unitig_seqs[u1] = s1 + br.substr(k) + s2.substr(k);
                 u_adj[u1] = u_adj[u2];
                 u_adj[u2].clear();
@@ -2006,18 +2345,12 @@ static DeNovoStats run_denovo_pipeline(
         if (any_merged) {
             for (auto& e : table.slots) {
                 if (e.key == UINT64_MAX) continue;
-                for (int b = 0; b < 4; ++b) {
-                    if (e.trans_uid[b] >= 0) e.trans_uid[b] = resolve_u(e.trans_uid[b]);
-                }
+                for (int b = 0; b < 4; ++b) if (e.trans_uid[b] >= 0) e.trans_uid[b] = resolve_u(e.trans_uid[b]);
             }
-            // Remap u_adj targets pointing into any merged u2 -> u1
-            for (int u = 0; u < n_u0; ++u) {
-                for (int& v : u_adj[u]) v = resolve_u(v);
-            }
+            for (int u = 0; u < n_u0; ++u) for (int& v : u_adj[u]) v = resolve_u(v);
         }
     }
 
-    // Group unitigs by connected component (locus)
     std::unordered_map<int, int> root_to_loc;
     std::vector<std::vector<int>> loc_unitigs;
     std::vector<int> u_to_loc(n_u, -1);
@@ -2025,125 +2358,94 @@ static DeNovoStats run_denovo_pipeline(
         if (unitig_seqs[u].empty()) continue;
         int r = uf_find(u);
         auto it = root_to_loc.find(r);
-        int lid = 0;
-        if (it == root_to_loc.end()) {
-            lid = static_cast<int>(loc_unitigs.size());
-            root_to_loc[r] = lid;
-            loc_unitigs.push_back({});
-        } else {
-            lid = it->second;
-        }
+        int lid = (it == root_to_loc.end()) ? static_cast<int>(loc_unitigs.size()) : it->second;
+        if (it == root_to_loc.end()) { root_to_loc[r] = lid; loc_unitigs.push_back({}); }
         u_to_loc[u] = lid;
         loc_unitigs[lid].push_back(u);
     }
     int n_loci = static_cast<int>(loc_unitigs.size());
     stats.n_loci = n_loci;
 
-    // Build per-locus topological DAGs
     std::vector<SegmentDAG> loc_dags(n_loci);
     std::vector<int> u_to_local(n_u, -1);
-
     for (int lid = 0; lid < n_loci; ++lid) {
         const auto& us = loc_unitigs[lid];
         int m = static_cast<int>(us.size());
-        // Kahn topological sort (breaking any repeat cycle deterministically by lowest in-degree)
         std::unordered_map<int, int> indeg;
+        indeg.reserve(static_cast<size_t>(m) * 2);
         for (int u : us) indeg[u] = 0;
-        for (int u : us) {
-            for (int v : u_adj[u]) if (indeg.count(v)) ++indeg[v];
-        }
-        std::vector<int> q;
-        for (int u : us) if (indeg[u] == 0) q.push_back(u);
+        for (int u : us) for (int v : u_adj[u]) if (indeg.count(v)) ++indeg[v];
+        using HeapItem = std::pair<int, int>;
+        std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
+        for (int u : us) pq.push({indeg[u], u});
         std::vector<int> topo;
         topo.reserve(m);
         std::unordered_set<int> seen;
-        while (static_cast<int>(topo.size()) < m) {
-            if (q.empty()) {
-                int best_u = -1, best_d = INT32_MAX;
-                for (int u : us) {
-                    if (!seen.count(u) && indeg[u] < best_d) { best_d = indeg[u]; best_u = u; }
-                }
-                q.push_back(best_u);
-            }
-            int u = q.back(); q.pop_back();
+        seen.reserve(static_cast<size_t>(m) * 2);
+        while (!pq.empty() && static_cast<int>(topo.size()) < m) {
+            auto [deg_u, u] = pq.top(); pq.pop();
             if (seen.count(u)) continue;
             seen.insert(u);
             topo.push_back(u);
             for (int v : u_adj[u]) {
-                if (indeg.count(v) && !seen.count(v)) {
-                    if (--indeg[v] == 0) q.push_back(v);
+                auto it = indeg.find(v);
+                if (it != indeg.end() && !seen.count(v)) {
+                    it->second = std::max(0, it->second - 1);
+                    pq.push({it->second, v});
                 }
             }
         }
-
-        auto& dag = loc_dags[lid];
-        dag.n_nodes = m;
-        dag.edges.assign(m, {});
-        dag.in_edges.assign(m, {});
-        dag.lengths.assign(m, 0.0);
-        dag.node_counts.assign(m, 0.0);
-        dag.node_seqs.resize(m);
-        dag.n_loci_genome = std::max(n_loci, 100);
-        dag.eps_hat = eps_hat;
-        dag.phi_disp = 0.0;
-        dag.k_overlap = k;
-
-        for (int i = 0; i < m; ++i) {
-            u_to_local[topo[i]] = i;
-            dag.node_seqs[i] = unitig_seqs[topo[i]];
-        }
-        for (int i = 0; i < m; ++i) {
-            for (int v_glob : u_adj[topo[i]]) {
-                int j = u_to_local[v_glob];
-                if (j > i) {
-                    dag.edges[i].push_back(j);
-                    dag.in_edges[j].push_back(i);
-                }
-            }
-            std::sort(dag.edges[i].begin(), dag.edges[i].end());
-        }
-        for (int i = 0; i < m; ++i) std::sort(dag.in_edges[i].begin(), dag.in_edges[i].end());
-
-        dag.is_start.assign(m, 0);
-        dag.is_end.assign(m, 0);
+        SegmentDAG& d = loc_dags[lid];
+        d.n_nodes = m; d.lengths.resize(m); d.edges.resize(m); d.in_edges.resize(m);
+        d.is_start.assign(m, 0); d.is_end.assign(m, 0); d.node_seqs.resize(m);
+        d.eps_hat = eps_hat; d.phi_disp = 0.05; d.alpha_fwer = 0.01; d.k_overlap = k; d.med_read_len_bp = static_cast<double>(med_len);
         double loc_bp = 0.0;
         for (int i = 0; i < m; ++i) {
-            if (dag.in_edges[i].empty()) dag.is_start[i] = 1;
-            if (dag.edges[i].empty()) dag.is_end[i] = 1;
-            double lv = static_cast<double>(std::max<int>(1, static_cast<int>(dag.node_seqs[i].size()) - (dag.in_edges[i].empty() ? 0 : k)));
-            dag.lengths[i] = lv;
-            loc_bp += lv;
+            int u = topo[i];
+            u_to_local[u] = i;
+            d.node_seqs[i] = unitig_seqs[u];
+            d.lengths[i] = static_cast<double>(std::max<int>(1, static_cast<int>(unitig_seqs[u].size()) - k));
+            loc_bp += d.lengths[i];
         }
-        dag.locus_len_bp = std::max(loc_bp, 100.0);
+        d.locus_len_bp = std::max(loc_bp, 100.0);
+        for (int i = 0; i < m; ++i) {
+            int u = topo[i];
+            for (int v : u_adj[u]) {
+                int j = u_to_local[v];
+                if (j > i && u_to_loc[v] == lid) {
+                    if (std::find(d.edges[i].begin(), d.edges[i].end(), j) == d.edges[i].end()) {
+                        d.edges[i].push_back(j);
+                        d.in_edges[j].push_back(i);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < m; ++i) {
+            std::sort(d.edges[i].begin(), d.edges[i].end());
+            std::sort(d.in_edges[i].begin(), d.in_edges[i].end());
+            if (d.in_edges[i].empty()) d.is_start[i] = 1;
+            if (d.edges[i].empty()) d.is_end[i] = 1;
+        }
     }
 
-    // Pass 5: Exact step=1 (k+1)-mer Read-Path Threading -> Per-Locus MEUs
-    std::vector<std::vector<MEU>> loc_meus(n_loci);
-
+    using MeuKey = std::pair<std::vector<int>, std::vector<int>>;
+    std::vector<std::map<MeuKey, double>> loc_agg_meus(n_loci);
     auto thread_one = [&](const std::string& r, int& out_lid, std::vector<int>& out_path) {
-        out_lid = -1;
-        out_path.clear();
+        out_lid = -1; out_path.clear();
         if (static_cast<int>(r.size()) < k + 1) return;
-        uint64_t km = 0;
-        int valid = 0;
+        uint64_t km = 0; int valid = 0;
         for (size_t i = 0; i < r.size(); ++i) {
             int b = base_to_2bit(r[i]);
             if (b < 0) { valid = 0; km = 0; continue; }
             if (valid >= k) {
-                const KmerEntry* ep = table.find(km);
-                if (ep) {
-                    int uid = ep->trans_uid[b];
-                    if (uid >= 0) {
-                        int lid = u_to_loc[uid];
-                        int local_id = u_to_local[uid];
-                        if (out_lid < 0) {
-                            out_lid = lid;
-                            out_path.push_back(local_id);
-                        } else if (lid == out_lid && out_path.back() != local_id) {
+                const auto* e = table.find(km);
+                if (e && e->trans_uid[b] >= 0) {
+                    int uid = e->trans_uid[b], lid = u_to_loc[uid], local_id = u_to_local[uid];
+                    if (lid >= 0 && local_id >= 0) {
+                        if (out_lid < 0) { out_lid = lid; out_path.push_back(local_id); }
+                        else if (lid == out_lid && out_path.back() != local_id && local_id > out_path.back()) {
                             const auto& outs = loc_dags[lid].edges[out_path.back()];
-                            if (std::binary_search(outs.begin(), outs.end(), local_id)) {
-                                out_path.push_back(local_id);
-                            }
+                            if (std::binary_search(outs.begin(), outs.end(), local_id)) out_path.push_back(local_id);
                         }
                     }
                 }
@@ -2153,83 +2455,84 @@ static DeNovoStats run_denovo_pipeline(
         }
     };
 
-    size_t n_pairs = is_paired ? reads_r1.size() : all_reads.size();
     int max_t = 1;
 #ifdef _OPENMP
-    max_t = omp_get_max_threads();
+    max_t = std::max(1, omp_get_max_threads());
 #endif
-    std::vector<std::vector<std::pair<int, MEU>>> tl_meus(max_t);
-
+    int rc5 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+        size_t n_c = c1.size();
+        std::vector<std::vector<std::pair<int, MeuKey>>> tl_keys(max_t);
 #pragma omp parallel
-    {
-        int tid = 0;
+        {
+            int tid = 0;
 #ifdef _OPENMP
-        tid = omp_get_thread_num();
+            tid = omp_get_thread_num();
 #endif
-        auto& local_buf = tl_meus[tid];
-        std::vector<int> p1, p2;
+            auto& lbuf = tl_keys[tid];
+            std::vector<int> p1, p2;
 #pragma omp for schedule(static)
-        for (size_t idx = 0; idx < n_pairs; ++idx) {
-            if (is_paired) {
-                int n_orient = add_rc ? 2 : 1;
-                for (int ori = 0; ori < n_orient; ++ori) {
-                    int lid1 = -1, lid2 = -1;
-                    if (ori == 0) {
-                        thread_one(all_reads[idx], lid1, p1);
-                        thread_one(all_reads[idx + n_pairs], lid2, p2);
-                    } else {
-                        thread_one(revcomp_str(all_reads[idx + n_pairs]), lid1, p1);
-                        thread_one(revcomp_str(all_reads[idx]), lid2, p2);
-                    }
-                if (lid1 >= 0 && lid1 == lid2 && !p1.empty() && !p2.empty()) {
-                    auto& first = (p1[0] <= p2[0]) ? p1 : p2;
-                    auto& second = (p1[0] <= p2[0]) ? p2 : p1;
-                    if (first.back() >= second.front()) {
-                        int pos_join = find_node_idx(first, second.front());
-                        if (pos_join >= 0) {
-                            bool compat = true;
-                            for (size_t k_i = 0; k_i + pos_join < first.size() && k_i < second.size(); ++k_i) {
-                                if (first[pos_join + k_i] != second[k_i]) { compat = false; break; }
-                            }
-                            if (compat) {
-                                std::vector<int> merged(first.begin(), first.begin() + pos_join);
-                                merged.insert(merged.end(), second.begin(), second.end());
-                                local_buf.push_back({lid1, {std::move(merged), {}, 1.0}});
-                            } else {
-                                local_buf.push_back({lid1, {first, {}, 1.0}});
-                                local_buf.push_back({lid1, {second, {}, 1.0}});
-                            }
+            for (size_t idx = 0; idx < n_c; ++idx) {
+                if (is_paired) {
+                    int n_ori = add_rc ? 2 : 1;
+                    for (int ori = 0; ori < n_ori; ++ori) {
+                        int lid1 = -1, lid2 = -1;
+                        if (ori == 0) { thread_one(c1[idx], lid1, p1); thread_one(c2[idx], lid2, p2); }
+                        else { thread_one(revcomp_str(c2[idx]), lid1, p1); thread_one(revcomp_str(c1[idx]), lid2, p2); }
+                        if (lid1 >= 0 && lid1 == lid2 && !p1.empty() && !p2.empty()) {
+                            auto& first = (p1[0] <= p2[0]) ? p1 : p2;
+                            auto& second = (p1[0] <= p2[0]) ? p2 : p1;
+                            if (first.back() >= second.front()) {
+                                int pos_join = find_node_idx(first, second.front());
+                                if (pos_join >= 0) {
+                                    bool compat = true;
+                                    for (size_t k_i = 0; k_i + pos_join < first.size() && k_i < second.size(); ++k_i)
+                                        if (first[pos_join + k_i] != second[k_i]) { compat = false; break; }
+                                    if (compat) {
+                                        std::vector<int> merged(first.begin(), first.begin() + pos_join);
+                                        merged.insert(merged.end(), second.begin(), second.end());
+                                        lbuf.push_back({lid1, {std::move(merged), {}}});
+                                    } else {
+                                        lbuf.push_back({lid1, {first, {}}});
+                                        lbuf.push_back({lid1, {second, {}}});
+                                    }
+                                } else lbuf.push_back({lid1, {first, second}});
+                            } else lbuf.push_back({lid1, {first, second}});
                         } else {
-                            local_buf.push_back({lid1, {first, second, 1.0}});
+                            if (lid1 >= 0 && !p1.empty()) lbuf.push_back({lid1, {p1, {}}});
+                            if (lid2 >= 0 && !p2.empty()) lbuf.push_back({lid2, {p2, {}}});
                         }
-                    } else {
-                        local_buf.push_back({lid1, {first, second, 1.0}});
                     }
                 } else {
-                    if (lid1 >= 0 && !p1.empty()) local_buf.push_back({lid1, {p1, {}, 1.0}});
-                    if (lid2 >= 0 && !p2.empty()) local_buf.push_back({lid2, {p2, {}, 1.0}});
+                    int lid = -1;
+                    thread_one(c1[idx], lid, p1);
+                    if (lid < 0 && add_rc) thread_one(revcomp_str(c1[idx]), lid, p1);
+                    if (lid >= 0 && !p1.empty()) lbuf.push_back({lid, {p1, {}}});
                 }
-                }
-            } else {
-                int lid = -1;
-                thread_one(all_reads[idx], lid, p1);
-                if (lid < 0 && add_rc) thread_one(revcomp_str(all_reads[idx]), lid, p1);
-                if (lid >= 0 && !p1.empty()) local_buf.push_back({lid, {p1, {}, 1.0}});
             }
         }
-    }
-    // Free FlatKmerTable memory immediately before locus solving (cuts Peak RAM!)
+        for (auto& lbuf : tl_keys)
+            for (auto& kv : lbuf) loc_agg_meus[kv.first][kv.second] += 1.0;
+    });
+    if (rc5 != 0) { stats.status = rc5; return stats; }
+
     table.slots.clear();
     table.slots.shrink_to_fit();
 
-    for (auto& buf : tl_meus) {
-        for (auto& kv : buf) loc_meus[kv.first].push_back(std::move(kv.second));
-        buf.clear();
-        buf.shrink_to_fit();
+    std::vector<std::vector<MEU>> loc_meus(n_loci);
+    int n_loci_surviving = 0;
+    for (int lid = 0; lid < n_loci; ++lid) {
+        double w_loc = 0.0;
+        loc_meus[lid].reserve(loc_agg_meus[lid].size());
+        for (auto& kv : loc_agg_meus[lid]) {
+            w_loc += kv.second;
+            loc_meus[lid].push_back({kv.first.first, kv.first.second, kv.second, 0u});
+        }
+        loc_agg_meus[lid].clear();
+        if (w_loc >= 2.0) ++n_loci_surviving;
     }
+    int fwer_loci = std::max(n_loci_surviving, 1);
+    for (int lid = 0; lid < n_loci; ++lid) loc_dags[lid].n_loci_genome = fwer_loci;
 
-    // Prune short dead-end sequencing-error tips (len <= 2*k, in_deg==0 or out_deg==0) via local channel-MDL
-    // against their fork's sibling depth before unified locus solving!
     for (int lid = 0; lid < n_loci; ++lid) {
         auto& dag = loc_dags[lid];
         auto& meus = loc_meus[lid];
@@ -2243,26 +2546,22 @@ static DeNovoStats run_denovo_pipeline(
         std::vector<int> kill(m, 0);
         for (int u = 0; u < m; ++u) {
             if (static_cast<int>(dag.node_seqs[u].size()) > 2 * k + 4) continue;
-            // Start tip: in_deg == 0, out_deg == 1, joins a node v with in_deg >= 2
             if (dag.in_edges[u].empty() && dag.edges[u].size() == 1) {
                 int v = dag.edges[u][0];
                 if (dag.in_edges[v].size() >= 2) {
                     double sib_max = 0.0;
                     for (int s : dag.in_edges[v]) if (s != u) sib_max = std::max(sib_max, nc[s]);
-                    if (sib_max > nc[u] && !local_channel_mdl_branch_test(nc[u], sib_max + nc[u], std::max(eps_hat, 0.01), 0.05, 4, m)) {
+                    if (sib_max > nc[u] && !local_channel_mdl_branch_test(nc[u], sib_max + nc[u], std::max(eps_hat, 0.01), 0.05, 4, m))
                         kill[u] = 1;
-                    }
                 }
             }
-            // End tip: out_deg == 0, in_deg == 1, exits a node v with out_deg >= 2
             if (dag.edges[u].empty() && dag.in_edges[u].size() == 1) {
                 int v = dag.in_edges[u][0];
                 if (dag.edges[v].size() >= 2) {
                     double sib_max = 0.0;
                     for (int s : dag.edges[v]) if (s != u) sib_max = std::max(sib_max, nc[s]);
-                    if (sib_max > nc[u] && !local_channel_mdl_branch_test(nc[u], sib_max + nc[u], std::max(eps_hat, 0.01), 0.05, 4, m)) {
+                    if (sib_max > nc[u] && !local_channel_mdl_branch_test(nc[u], sib_max + nc[u], std::max(eps_hat, 0.01), 0.05, 4, m))
                         kill[u] = 1;
-                    }
                 }
             }
         }
@@ -2284,22 +2583,13 @@ static DeNovoStats run_denovo_pipeline(
         }
     }
 
-    // Pass 6: OpenMP-Parallel Unified WEFT Core Solver across ALL Loci!
     std::vector<LocusSolution> sols(n_loci);
 #pragma omp parallel for schedule(dynamic, 4)
     for (int lid = 0; lid < n_loci; ++lid) {
-        if (!loc_meus[lid].empty()) {
-            sols[lid] = solve_locus_internal(loc_dags[lid], loc_meus[lid]);
-        }
+        if (!loc_meus[lid].empty()) sols[lid] = solve_locus_internal(loc_dags[lid], loc_meus[lid]);
     }
 
-    // Deduplicate exact & near-identical reverse-complement mirror transcripts (sorted longest/highest-abundance first)
-    struct EmittedCand {
-        int lid, tidx;
-        std::string seq;
-        double abund, dmdl;
-        int n_unphased;
-    };
+    struct EmittedCand { int lid, tidx; std::string seq; double abund, dmdl; int n_unphased; };
     std::vector<EmittedCand> cands;
     for (int lid = 0; lid < n_loci; ++lid) {
         const auto& s = sols[lid];
@@ -2328,23 +2618,18 @@ static DeNovoStats run_denovo_pipeline(
             int n_samp = 0, n_hit = 0;
             size_t step_s = std::max<size_t>(1, (rc.size() > static_cast<size_t>(k)) ? (rc.size() - k) / 32 : 1);
             for (size_t pos = 0; pos + static_cast<size_t>(k) <= rc.size(); pos += step_s) {
-                uint64_t km_s = 0;
-                bool ok_k = true;
+                uint64_t km_s = 0; bool ok_k = true;
                 for (int j = 0; j < k; ++j) {
                     int b = base_to_2bit(rc[pos + j]);
                     if (b < 0) { ok_k = false; break; }
                     km_s = (km_s << 2) | static_cast<uint64_t>(b);
                 }
-                if (ok_k) {
-                    ++n_samp;
-                    if (seen_rc_kmers.count(km_s)) ++n_hit;
-                }
+                if (ok_k) { ++n_samp; if (seen_rc_kmers.count(km_s)) ++n_hit; }
             }
             if (n_samp >= 4 && n_hit * 4 >= n_samp * 3) continue;
             seen_canon.insert(canon);
             for (size_t pos = 0; pos + static_cast<size_t>(k) <= seq.size(); pos += step_s) {
-                uint64_t km_s = 0;
-                bool ok_k = true;
+                uint64_t km_s = 0; bool ok_k = true;
                 for (int j = 0; j < k; ++j) {
                     int b = base_to_2bit(seq[pos + j]);
                     if (b < 0) { ok_k = false; break; }
@@ -2531,6 +2816,8 @@ int weft_ref_assemble_c(
     int use_umi,
     const char* umi_tag,
     const char* cb_tag,
+    const char* guide_gtf,
+    const char* out_cell_matrix,
     int* out_n_tx
 ) {
     try {
@@ -2545,7 +2832,9 @@ int weft_ref_assemble_c(
         std::string ofa = out_fasta ? std::string(out_fasta) : std::string();
         std::string ut = (umi_tag && umi_tag[0]) ? std::string(umi_tag) : std::string("UB");
         std::string ct = (cb_tag && cb_tag[0]) ? std::string(cb_tag) : std::string("CB");
-        return weft::run_ref_bam_pipeline(bams, std::string(out_gtf), rf, ofa, stranded_mode, threads, use_umi, ut, ct, out_n_tx);
+        std::string gg = guide_gtf ? std::string(guide_gtf) : std::string();
+        std::string ocm = out_cell_matrix ? std::string(out_cell_matrix) : std::string();
+        return weft::run_ref_bam_pipeline(bams, std::string(out_gtf), rf, ofa, stranded_mode, threads, use_umi, ut, ct, gg, ocm, out_n_tx);
     } catch (...) {
         return -5;
     }
