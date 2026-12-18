@@ -1685,3 +1685,67 @@ def test_pe_groups_retains_mate_when_other_mate_splits_across_rejected_splice_ga
         txs2 = assemble_reference(b2, os.path.join(td, "pe_split_r2.gtf"), ref_fasta=fa2, threads=2)
         chains2 = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in txs2}
         assert chains2 == {((300, 601), (800, 1101)), ((200, 601), (800, 1101))}, f"Split R2 dropped isoform B: {chains2}"
+
+
+def test_ref_bam_mate_unmapped_r2_strand_preserved():
+    """Mate-unmapped R2 reads (0x1|0x8|0x80) must preserve paired-end R2 orientation instead of
+    being treated as R1/single-end and flipped to the opposite strand in both RF and FR libraries."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 6000)
+        seq[3300:3302] = list("GT"); seq[3598:3600] = list("AG")
+        fa = os.path.join(td, "st.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]}
+
+        # Build a BAM containing:
+        #  - Region [3100, 3800): 25 properly paired spliced RF reads so auto mode calibrates pe_mode == reverse (2)
+        #  - Region [100, 350):   30 unspliced mate-unmapped forward R2 (0x1|0x8|0x80)  -> '+' in RF, '-' in FR
+        #  - Region [1500, 1750): 30 unspliced mate-unmapped reverse R2 (0x1|0x8|0x10|0x80) -> '-' in RF, '+' in FR
+        #  - Region [4500, 4750): 30 unspliced mate-unmapped forward R1 (0x1|0x8|0x40)  -> '-' in RF, '+' in FR
+        u1 = os.path.join(td, "u1.bam"); b1 = os.path.join(td, "r2_unm.bam")
+        with pysam.AlignmentFile(u1, "wb", header=hdr) as out:
+            for i in range(25):
+                off = i % 5
+                r2 = pysam.AlignedSegment()
+                r2.query_name = f"cal_{i}"; r2.query_sequence = "A" * (300 - off)
+                r2.flag = 0x1 | 0x2 | 0x20 | 0x80; r2.reference_id = 0; r2.reference_start = 3100 + off
+                r2.next_reference_id = 0; r2.next_reference_start = 3650; r2.template_length = 650
+                r2.mapping_quality = 60; r2.cigar = [(0, 200 - off), (3, 300), (0, 100)]
+                r2.query_qualities = pysam.qualitystring_to_array("I" * (300 - off)); r2.set_tag("NM", 0)
+                out.write(r2)
+                r1 = pysam.AlignedSegment()
+                r1.query_name = f"cal_{i}"; r1.query_sequence = "A" * 150
+                r1.flag = 0x1 | 0x2 | 0x10 | 0x40; r1.reference_id = 0; r1.reference_start = 3650
+                r1.next_reference_id = 0; r1.next_reference_start = 3100 + off; r1.template_length = -650
+                r1.mapping_quality = 60; r1.cigar = [(0, 150)]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * 150); r1.set_tag("NM", 0)
+                out.write(r1)
+            for prefix, start_base, flag in [
+                ("r2f", 100, 0x1 | 0x8 | 0x80),
+                ("r2r", 1500, 0x1 | 0x8 | 0x10 | 0x80),
+                ("r1f", 4500, 0x1 | 0x8 | 0x40),
+            ]:
+                for i in range(30):
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"{prefix}_{i}"; a.query_sequence = "A" * 150
+                    a.flag = flag; a.reference_id = 0; a.reference_start = start_base + (i % 20) * 5
+                    a.mapping_quality = 60; a.cigar = [(0, 150)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 150); a.set_tag("NM", 0)
+                    out.write(a)
+        pysam.sort("-o", b1, u1); os.remove(u1)
+
+        def region_txs(txs, lo, hi):
+            return [t for t in txs if lo <= t.exons[0][0] < hi]
+
+        for mode, exp in [
+            ("reverse", {"r2f": "+", "r2r": "-", "r1f": "-"}),
+            ("auto",    {"r2f": "+", "r2r": "-", "r1f": "-"}),
+            ("forward", {"r2f": "-", "r2r": "+", "r1f": "+"}),
+        ]:
+            txs = assemble_reference(b1, os.path.join(td, f"r2_{mode}.gtf"), ref_fasta=fa, stranded=mode, threads=2)
+            for name, (lo, hi) in [("r2f", (0, 1000)), ("r2r", (1200, 2200)), ("r1f", (4200, 5200))]:
+                sub = region_txs(txs, lo, hi)
+                assert len(sub) == 1 and sub[0].strand == exp[name], (
+                    f"mode={mode}, {name}: expected 1 tx on {exp[name]!r}, got {[(t.exons, t.strand) for t in sub]}"
+                )

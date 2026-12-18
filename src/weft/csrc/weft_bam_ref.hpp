@@ -1936,9 +1936,10 @@ static int run_ref_bam_pipeline(
                 size_t bidx = static_cast<size_t>(rec.start / 1000);
                 if (bidx < chrom_bins.size()) {
                     if (chrom_bins[bidx] < UINT32_MAX) ++chrom_bins[bidx];
-                    bool is_p = ((rec.flag & 0x1u) != 0) && ((rec.flag & 0x8u) == 0);
-                    bool is_rev = (rec.flag & 0x10u) != 0, is_r1 = (rec.flag & 0x40u) != 0;
-                    bool fwd_tx = (!is_p || is_r1) ? !is_rev : is_rev;
+                    bool is_pe = (rec.flag & 0x1u) != 0;
+                    bool is_rev = (rec.flag & 0x10u) != 0;
+                    bool is_r2 = is_pe && ((rec.flag & 0x80u) != 0) && ((rec.flag & 0x40u) == 0);
+                    bool fwd_tx = is_r2 ? is_rev : !is_rev;
                     if (fwd_tx) { if (chrom_bins_fwd[bidx] < UINT32_MAX) ++chrom_bins_fwd[bidx]; }
                     else { if (chrom_bins_rev[bidx] < UINT32_MAX) ++chrom_bins_rev[bidx]; }
                 }
@@ -1974,12 +1975,12 @@ static int run_ref_bam_pipeline(
                     else if (mv > pv) st = '-';
                 }
                 if (st == '+' || st == '-') {
-                    bool is_p = ((rec.flag & 0x1u) != 0) && ((rec.flag & 0x8u) == 0);
+                    bool is_pe = (rec.flag & 0x1u) != 0;
                     bool is_rev = (rec.flag & 0x10u) != 0;
-                    bool is_r1 = (rec.flag & 0x40u) != 0;
+                    bool is_r2 = is_pe && ((rec.flag & 0x80u) != 0) && ((rec.flag & 0x40u) == 0);
                     char rd = is_rev ? '-' : '+';
-                    if (!is_p) { if (st == rd) ++se_f; else ++se_r; }
-                    else { bool fm = is_r1 ? (st == rd) : (st != rd); if (fm) ++pe_f; else ++pe_r; }
+                    if (!is_pe) { if (st == rd) ++se_f; else ++se_r; }
+                    else { bool fm = is_r2 ? (st != rd) : (st == rd); if (fm) ++pe_f; else ++pe_r; }
                 }
             }
         }
@@ -2105,12 +2106,13 @@ static int run_ref_bam_pipeline(
                 else if (mv > pv) r.strand = '-';
             }
             if (r.strand == 0) {
-                bool is_p = ((r.flag & 0x1u) != 0) && ((r.flag & 0x8u) == 0);
-                int mode = is_p ? cal.pe_mode : cal.se_mode;
+                bool is_pe = (r.flag & 0x1u) != 0;
+                int mode = is_pe ? cal.pe_mode : cal.se_mode;
                 if (mode == 1 || mode == 2) {
-                    bool is_rev = (r.flag & 0x10u) != 0, is_r1 = (r.flag & 0x40u) != 0;
+                    bool is_rev = (r.flag & 0x10u) != 0;
+                    bool is_r2 = is_pe && ((r.flag & 0x80u) != 0) && ((r.flag & 0x40u) == 0);
                     char rd = is_rev ? '-' : '+', od = is_rev ? '+' : '-';
-                    r.strand = (mode == 1) ? ((!is_p || is_r1) ? rd : od) : ((!is_p || is_r1) ? od : rd);
+                    r.strand = (mode == 1) ? (is_r2 ? od : rd) : (is_r2 ? rd : od);
                 }
             }
             if (((r.flag & 0x1u) != 0) && !(r.flag & 0x8u) && r.qname_hash != 0 && (r.strand == '+' || r.strand == '-'))
