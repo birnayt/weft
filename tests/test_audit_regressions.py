@@ -1749,3 +1749,72 @@ def test_ref_bam_mate_unmapped_r2_strand_preserved():
                 assert len(sub) == 1 and sub[0].strand == exp[name], (
                     f"mode={mode}, {name}: expected 1 tx on {exp[name]!r}, got {[(t.exons, t.strand) for t in sub]}"
                 )
+
+
+def test_denovo_rf_and_unstranded_pe_gap_bridge_orientation():
+    """Reverse-stranded (RF) and unstranded paired-end de novo assembly must bridge mate-linked 13..k-1 bp
+    overlaps identically to forward-stranded (FR) without fusing unrelated transcripts sharing a 16 bp boundary."""
+    rng = np.random.default_rng(777)
+    rc = lambda s: s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+    tx_seq = "".join(rng.choice(list("ACGT"), size=1200))
+
+    with tempfile.TemporaryDirectory() as td:
+        def write_pair_set(r1_p, r2_p, orient, add_bridge=True):
+            with open(r1_p, "w") as f1, open(r2_p, "w") as f2:
+                rid = 0
+                for lo, hi in ((0, 608), (592, 1200)):
+                    starts = list(range(lo, hi - 250 + 1, 3))
+                    if starts[-1] != hi - 250:
+                        starts.append(hi - 250)
+                    for st in starts:
+                        frag = tx_seq[st:st + 250]
+                        s5, s3 = frag[:120], frag[-120:]
+                        if orient == "FR":
+                            f1.write(f"@p{rid}\n{s5}\n+\n{'I'*120}\n")
+                            f2.write(f"@p{rid}\n{rc(s3)}\n+\n{'I'*120}\n")
+                        else:
+                            f1.write(f"@p{rid}\n{rc(s3)}\n+\n{'I'*120}\n")
+                            f2.write(f"@p{rid}\n{s5}\n+\n{'I'*120}\n")
+                        rid += 1
+                if add_bridge:
+                    for i in range(30):
+                        st5 = 460 + (i % 15) * 2
+                        st3 = 620 + (i % 15) * 2
+                        s5 = tx_seq[st5:st5 + 120]
+                        s3 = tx_seq[st3:st3 + 120]
+                        if orient == "FR":
+                            f1.write(f"@br{rid}\n{s5}\n+\n{'I'*120}\n")
+                            f2.write(f"@br{rid}\n{rc(s3)}\n+\n{'I'*120}\n")
+                        else:
+                            f1.write(f"@br{rid}\n{rc(s3)}\n+\n{'I'*120}\n")
+                            f2.write(f"@br{rid}\n{s5}\n+\n{'I'*120}\n")
+                        rid += 1
+
+        # 1. Forward (FR), Reverse (RF), Unstranded (RF), and Unstranded (FR) -> all bridge cleanly to 1 full-length contig!
+        for name, orient, mode in [
+            ("fr", "FR", "forward"),
+            ("rf", "RF", "reverse"),
+            ("un_rf", "RF", "unstranded"),
+            ("un_fr", "FR", "unstranded"),
+        ]:
+            r1 = os.path.join(td, f"{name}_R1.fq")
+            r2 = os.path.join(td, f"{name}_R2.fq")
+            out_fa = os.path.join(td, f"{name}.fa")
+            write_pair_set(r1, r2, orient, add_bridge=True)
+            res = assemble_denovo(r1, out_fa, r2_paths=r2, threads=2, stranded=mode)
+            lens = [len(l.strip()) for l in open(out_fa) if not l.startswith(">")]
+            assert res.n_transcripts == 1 and max(lens) >= 1100, (
+                f"Mode {name} ({mode}) failed to bridge mate-linked overlap: n_tx={res.n_transcripts}, lens={lens}"
+            )
+
+        # 2. Symmetric negative controls: same 16 bp shared boundary with ZERO bridging mates must stay 2 separate contigs
+        #    in both reverse and unstranded modes!
+        for nb_name, nb_mode in [("nb_rf", "reverse"), ("nb_un", "unstranded")]:
+            r1_nb = os.path.join(td, f"{nb_name}_R1.fq")
+            r2_nb = os.path.join(td, f"{nb_name}_R2.fq")
+            out_nb = os.path.join(td, f"{nb_name}.fa")
+            write_pair_set(r1_nb, r2_nb, "RF", add_bridge=False)
+            res_nb = assemble_denovo(r1_nb, out_nb, r2_paths=r2_nb, threads=2, stranded=nb_mode)
+            assert res_nb.n_transcripts == 2, (
+                f"Unbridged transcripts falsely fused in {nb_mode} mode: n_tx={res_nb.n_transcripts}"
+            )

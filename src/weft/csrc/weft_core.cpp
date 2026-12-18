@@ -2646,12 +2646,28 @@ static DeNovoStats run_denovo_pipeline(
             return found;
         };
         int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
-            for (const auto& s : c1) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
-            for (const auto& s : c2) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
-            if (is_paired) {
-                for (size_t i = 0; i < c1.size(); ++i) {
-                    int u1 = uid_edge(c1[i], true), u2 = uid_edge(c2[i], false);
-                    if (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0) pe_links[{u1, u2}] += 1;
+            if (!is_paired) {
+                for (const auto& s : c1) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
+                return;
+            }
+            for (size_t i = 0; i < c1.size(); ++i) {
+                scan_gap_read(c1[i]);
+                scan_gap_read(c2[i]);
+                const std::string& a = (stranded_mode == 2) ? c2[i] : c1[i];
+                const std::string& b = (stranded_mode == 2) ? c1[i] : c2[i];
+                int u1 = uid_edge(a, true), u2 = uid_edge(b, false);
+                bool added_fwd = (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0);
+                if (added_fwd) pe_links[{u1, u2}] += 1;
+                if (add_rc) {
+                    std::string ra = revcomp_str(a);
+                    std::string rb = revcomp_str(b);
+                    scan_gap_read(ra);
+                    scan_gap_read(rb);
+                    int r1 = uid_edge(rb, true), r2 = uid_edge(ra, false);
+                    if (r1 >= 0 && r2 >= 0 && r1 != r2 && u_out_deg[r1] == 0 && u_in_deg[r2] == 0 &&
+                        (!added_fwd || r1 != u1 || r2 != u2)) {
+                        pe_links[{r1, r2}] += 1;
+                    }
                 }
             }
         });
