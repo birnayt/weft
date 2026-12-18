@@ -1482,3 +1482,96 @@ def test_multi_bam_discordant_sq_contig_order_matches_aligned_headers():
         assert {t.chrom for t in tx_aligned} == {"chr1", "chr2", "chr3"}
         assert summarize(tx_discord) == summarize(tx_aligned)
         assert summarize(tx_swapped) == summarize(tx_aligned)
+
+
+def test_chimeric_component_split_clips_fragments_without_cross_gene_duplication():
+    """Post-validation component splitting must bound each component by its FragSpan window so chimeric reads
+    spanning two genes cannot leak Gene 2's exons/introns into Gene 1, while genuine long-intron genes stay intact."""
+    with tempfile.TemporaryDirectory() as td:
+        G = 60000
+        seq = list("A" * G)
+        for d, a_p in [(300, 600), (50300, 50600), (800, 50100)]:
+            seq[d:d + 2] = list("GT")
+            seq[a_p - 2:a_p] = list("AG")
+        fa = os.path.join(td, "ch.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+
+        # 1. Two independent genes + 3 distinct chimeric reads carrying rejected bridge introns + Gene 2's valid intron
+        u1 = os.path.join(td, "u1.bam"); b1 = os.path.join(td, "chim.bam")
+        with pysam.AlignmentFile(u1, "wb", header=hdr) as out:
+            for i in range(20):
+                off = i % 5
+                for name, st in ((f"g1_{i}", 100 + off), (f"g2_{i}", 50100 + off)):
+                    a = pysam.AlignedSegment()
+                    a.query_name = name; a.query_sequence = "A" * (400 - off); a.flag = 0; a.reference_id = 0
+                    a.reference_start = st; a.mapping_quality = 60
+                    a.cigar = [(0, 200 - off), (3, 300), (0, 200)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            for k in range(3):
+                ch = pysam.AlignedSegment()
+                ch.query_name = f"CHIM_{k}"; ch.query_sequence = "A" * (550 + k * 15); ch.flag = 0; ch.reference_id = 0
+                ch.reference_start = 100; ch.mapping_quality = 60
+                ch.cigar = [(0, 150 + k * 15), (3, 49850 - k * 15), (0, 200), (3, 300), (0, 200)]
+                ch.query_qualities = pysam.qualitystring_to_array("I" * (550 + k * 15))
+                ch.set_tag("XS", "+"); ch.set_tag("NM", 0); out.write(ch)
+        pysam.sort("-o", b1, u1); os.remove(u1)
+        tx1 = assemble_reference(b1, os.path.join(td, "chim.gtf"), ref_fasta=fa, threads=2)
+        assert len(tx1) == 2, f"Expected exact 2 transcripts (no cross-gene duplicate), got {[(t.gene_id, t.exons) for t in tx1]}"
+        assert {tuple(t.exons) for t in tx1} == {((101, 300), (601, 800)), ((50101, 50300), (50601, 50800))}
+
+        # 2. Symmetric positive control: genuine 4-exon gene with a valid 49.3-kb canonical intron stays 1 intact transcript!
+        u2 = os.path.join(td, "u2.bam"); b2 = os.path.join(td, "long_iv.bam")
+        with pysam.AlignmentFile(u2, "wb", header=hdr) as out:
+            for i in range(15):
+                off = i % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"lg_{i}"; a.query_sequence = "A" * (800 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 100 + off; a.mapping_quality = 60
+                a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 49300), (0, 200), (3, 300), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (800 - off))
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+        pysam.sort("-o", b2, u2); os.remove(u2)
+        tx2 = assemble_reference(b2, os.path.join(td, "long_iv.gtf"), ref_fasta=fa, threads=2)
+        assert len(tx2) == 1 and len(tx2[0].exons) == 4
+
+        # 3. Adjacent components separated by 60 bp (just above the 50 bp component merge gap) with chimeras
+        #    must not leak fragments across the boundary!
+        u3 = os.path.join(td, "u3.bam"); b3 = os.path.join(td, "adj_chim.bam")
+        seq3 = list("A" * 5000)
+        for d, a_p in [(300, 600), (1160, 1460)]:
+            seq3[d:d + 2] = list("GT"); seq3[a_p - 2:a_p] = list("AG")
+        fa3 = os.path.join(td, "adj.fa")
+        open(fa3, "w").write(">chr1\n" + "".join(seq3) + "\n")
+        pysam.faidx(fa3)
+        hdr3 = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 5000}]}
+        with pysam.AlignmentFile(u3, "wb", header=hdr3) as out:
+            for i in range(20):
+                off = i % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"g1_{i}"; a.query_sequence = "A" * (400 - off)
+                a.flag = 0; a.reference_id = 0; a.reference_start = 100 + off
+                a.mapping_quality = 60; a.cigar = [(0, 200 - off), (3, 300), (0, 200)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+                b = pysam.AlignedSegment()
+                b.query_name = f"g2_{i}"; b.query_sequence = "A" * (500 - off)
+                b.flag = 0; b.reference_id = 0; b.reference_start = 860 + off
+                b.mapping_quality = 60; b.cigar = [(0, 300 - off), (3, 300), (0, 200)]
+                b.query_qualities = pysam.qualitystring_to_array("I" * (500 - off))
+                b.set_tag("XS", "+"); b.set_tag("NM", 0); out.write(b)
+            for k in range(3):
+                c = pysam.AlignedSegment()
+                c.query_name = f"ach_{k}"; c.query_sequence = "A" * 500
+                c.flag = 0; c.reference_id = 0; c.reference_start = 600 + k * 5
+                c.mapping_quality = 60
+                gap_len = (860 + k * 5) - (700 + k * 5)
+                c.cigar = [(0, 100), (3, gap_len), (0, 300 - k * 5), (3, 300), (0, 100 + k * 5)]
+                c.query_qualities = pysam.qualitystring_to_array("I" * 500)
+                c.set_tag("XS", "+"); c.set_tag("NM", 0); out.write(c)
+        pysam.sort("-o", b3, u3); os.remove(u3)
+        tx3 = assemble_reference(b3, os.path.join(td, "adj.gtf"), ref_fasta=fa3, threads=2)
+        assert len(tx3) == 2, f"Adjacent-component chimera leaked across 60 bp gap: {[(t.gene_id, t.exons) for t in tx3]}"
+        assert {(t.exons[0][0], t.exons[-1][1]) for t in tx3} == {(101, 800), (861, 1660)}
