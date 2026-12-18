@@ -621,7 +621,10 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     bool use_umi,
     const std::set<std::pair<int32_t, int32_t>>& valid_introns,
     const std::map<std::pair<int32_t, int32_t>, std::pair<int32_t, int32_t>>& raw_to_snapped,
-    const std::map<std::pair<int32_t, int32_t>, double>& intron_cnts
+    const std::map<std::pair<int32_t, int32_t>, double>& intron_cnts,
+    bool has_comp_bounds = false,
+    int32_t comp_min = 0,
+    int32_t comp_max = 0
 ) {
     (void)chrom_seq;
     (void)guide;
@@ -636,12 +639,17 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     };
     std::vector<CleanFrag> clean_reads;
     clean_reads.reserve(reads.size());
+    auto in_comp_window = [&](const std::vector<std::pair<int32_t, int32_t>>& blks) -> bool {
+        if (!has_comp_bounds || blks.empty()) return true;
+        int32_t fs = blks.front().first, fe = blks.back().second;
+        return (fe > comp_min && fs < comp_max);
+    };
     for (const auto* r : reads) {
         double p_uniq = (r->mapq == 255 || r->mapq >= 40) ? 1.0 : (1.0 - std::pow(10.0, -static_cast<double>(r->mapq) / 10.0));
         double rw = std::min(1.0 / static_cast<double>(std::max<uint16_t>(r->nh, 1)), p_uniq);
         if (rw <= 1e-6) continue;
         if (r->introns.empty()) {
-            clean_reads.push_back({r, rw, r->exons, {}});
+            if (in_comp_window(r->exons)) clean_reads.push_back({r, rw, r->exons, {}});
             continue;
         }
         std::vector<std::pair<int32_t, int32_t>> cb, civ;
@@ -655,13 +663,13 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                 nxt.first = sn.second;
                 if (nxt.second > nxt.first) { cb.push_back(nxt); civ.push_back(sn); }
             } else {
-                if (!cb.empty() && cb.back().second > cb.back().first)
+                if (!cb.empty() && cb.back().second > cb.back().first && in_comp_window(cb))
                     clean_reads.push_back({r, rw, std::move(cb), std::move(civ)});
                 cb.clear(); civ.clear();
                 cb.push_back(r->exons[i + 1]);
             }
         }
-        if (!cb.empty() && cb.back().second > cb.back().first)
+        if (!cb.empty() && cb.back().second > cb.back().first && in_comp_window(cb))
             clean_reads.push_back({r, rw, std::move(cb), std::move(civ)});
     }
     if (clean_reads.size() < 2) return {};
@@ -1665,10 +1673,11 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
     }
 
     std::vector<std::vector<const BamReadRec*>> comps;
+    std::vector<std::pair<int32_t, int32_t>> comp_bounds;
     if (!fspans.empty()) {
         std::vector<const BamReadRec*> cur_r;
         std::unordered_set<const BamReadRec*> cur_seen;
-        int32_t ce = fspans[0].e;
+        int32_t cs = fspans[0].s, ce = fspans[0].e;
         cur_r.push_back(fspans[0].r);
         cur_seen.insert(fspans[0].r);
         for (size_t i = 1; i < fspans.size(); ++i) {
@@ -1677,13 +1686,16 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
                 ce = std::max(ce, fspans[i].e);
             } else {
                 comps.push_back(std::move(cur_r));
+                comp_bounds.push_back({cs, ce});
                 cur_r.clear(); cur_seen.clear();
                 cur_r.push_back(fspans[i].r);
                 cur_seen.insert(fspans[i].r);
+                cs = fspans[i].s;
                 ce = fspans[i].e;
             }
         }
         comps.push_back(std::move(cur_r));
+        comp_bounds.push_back({cs, ce});
     }
 
     if (comps.size() <= 1) {
@@ -1692,11 +1704,8 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
 
     std::vector<RefAssembledTx> all_out;
     for (size_t ci = 0; ci < comps.size(); ++ci) {
-        int32_t c_min = INT32_MAX, c_max = INT32_MIN;
-        for (const auto* r : comps[ci]) {
-            if (r->start < c_min) c_min = r->start;
-            if (r->end > c_max) c_max = r->end;
-        }
+        int32_t c_min = comp_bounds[ci].first;
+        int32_t c_max = comp_bounds[ci].second;
         std::set<std::pair<int32_t, int32_t>> sub_vi;
         std::map<std::pair<int32_t, int32_t>, double> sub_ic;
         for (auto it = valid_introns.lower_bound({c_min - 16, INT32_MIN}); it != valid_introns.end() && it->first <= c_max + 16; ++it) {
@@ -1706,7 +1715,7 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
                 if (cit != intron_cnts.end()) sub_ic[*it] = cit->second;
             }
         }
-        auto sub_txs = assemble_component_ref_cpp(chrom, strand, base_locus_idx, comps[ci], chrom_seq, cal, guide, use_umi, sub_vi, raw_to_snapped, sub_ic);
+        auto sub_txs = assemble_component_ref_cpp(chrom, strand, base_locus_idx, comps[ci], chrom_seq, cal, guide, use_umi, sub_vi, raw_to_snapped, sub_ic, true, c_min, c_max);
         for (auto& stx : sub_txs) { stx.gene_id += "c" + std::to_string(ci + 1); }
         for (auto& t : sub_txs) all_out.push_back(std::move(t));
     }
