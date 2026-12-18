@@ -4,7 +4,9 @@
 
 **v0.5.0** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
 
-https://github.com/user-attachments/assets/fc64da76-7541-46c2-b06d-e159f8dc4e75
+https://github.com/user-attachments/assets/e8701945-349e-4106-9721-095df32704f9
+
+*Explainer film (4:30, 1080p60) — recorded on v0.5.0. Full 1080p60 master MP4 is attached to the [v0.5.0 release](https://github.com/openevidence/weft/releases/tag/v0.5.0).*
 
 WEFT (`weft-asm`) assembles full-length isoforms from short reads, long reads (PacBio Iso-Seq, ONT cDNA and direct RNA), hybrid short + long data, and UMI-tagged single-cell RNA-seq. One streaming C++20/OpenMP engine runs with a reference genome or fully *de novo*, with zero tuning knobs.
 
