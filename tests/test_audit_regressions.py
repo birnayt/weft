@@ -1575,3 +1575,113 @@ def test_chimeric_component_split_clips_fragments_without_cross_gene_duplication
         tx3 = assemble_reference(b3, os.path.join(td, "adj.gtf"), ref_fasta=fa3, threads=2)
         assert len(tx3) == 2, f"Adjacent-component chimera leaked across 60 bp gap: {[(t.gene_id, t.exons) for t in tx3]}"
         assert {(t.exons[0][0], t.exons[-1][1]) for t in tx3} == {(101, 800), (861, 1660)}
+
+
+def test_pe_groups_retains_mate_when_other_mate_splits_across_rejected_splice_gap():
+    """When one mate of a paired-end read splits into multiple clean fragments across a rejected splice gap,
+    pe_groups must preserve the other mate instead of silently dropping entries beyond index 1."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 4000)
+        for d, a_p in [(300, 600), (800, 1100), (800, 1500)]:
+            seq[d:d + 2] = list("GT")
+            seq[a_p - 2:a_p] = list("AG")
+        fa = os.path.join(td, "pe_split.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+        u = os.path.join(td, "u.bam"); b = os.path.join(td, "pe_split.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(25):
+                off = i % 5
+                r1 = pysam.AlignedSegment()
+                r1.query_name = f"isoA_{i}"; r1.query_sequence = "A" * (200 - off)
+                r1.flag = 0x1 | 0x2 | 0x20 | 0x40; r1.reference_id = 0; r1.reference_start = 150 + off
+                r1.next_reference_id = 0; r1.next_reference_start = 700; r1.template_length = 600
+                r1.mapping_quality = 60; r1.cigar = [(0, 150 - off), (3, 300), (0, 50)]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * (200 - off))
+                r1.set_tag("XS", "+"); r1.set_tag("NM", 0); out.write(r1)
+                r2 = pysam.AlignedSegment()
+                r2.query_name = f"isoA_{i}"; r2.query_sequence = "A" * 200
+                r2.flag = 0x1 | 0x2 | 0x10 | 0x80; r2.reference_id = 0; r2.reference_start = 700
+                r2.next_reference_id = 0; r2.next_reference_start = 150 + off; r2.template_length = -600
+                r2.mapping_quality = 60; r2.cigar = [(0, 100), (3, 300), (0, 100)]
+                r2.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                r2.set_tag("XS", "+"); r2.set_tag("NM", 0); out.write(r2)
+            for i in range(15):
+                gap_s = 120 + i * 7
+                r1 = pysam.AlignedSegment()
+                r1.query_name = f"isoB_{i}"; r1.query_sequence = "A" * (175)
+                r1.flag = 0x1 | 0x2 | 0x20 | 0x40; r1.reference_id = 0; r1.reference_start = 100
+                r1.next_reference_id = 0; r1.next_reference_start = 700; r1.template_length = 1500
+                r1.mapping_quality = 60; r1.cigar = [(0, gap_s - 100), (3, 25), (0, 300 - gap_s - 25)]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * 175)
+                r1.set_tag("XS", "+"); r1.set_tag("NM", 0); out.write(r1)
+                r2 = pysam.AlignedSegment()
+                r2.query_name = f"isoB_{i}"; r2.query_sequence = "A" * 200
+                r2.flag = 0x1 | 0x2 | 0x10 | 0x80; r2.reference_id = 0; r2.reference_start = 700
+                r2.next_reference_id = 0; r2.next_reference_start = 100; r2.template_length = -1500
+                r2.mapping_quality = 60; r2.cigar = [(0, 100), (3, 700), (0, 100)]
+                r2.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                r2.set_tag("XS", "+"); r2.set_tag("NM", 0); out.write(r2)
+        pysam.sort("-o", b, u); os.remove(u)
+        txs = assemble_reference(b, os.path.join(td, "pe_split.gtf"), ref_fasta=fa, threads=2)
+        chains = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in txs}
+        assert chains == {((300, 601), (800, 1101)), ((300, 601), (800, 1501))}, f"Split R1 dropped isoform B: {chains}"
+
+        # Symmetric case: R2 (downstream mate) splits across rejected splice gap while R1 carries an
+        # upstream alternative intron (200..600) that must NOT be dropped!
+        seq2 = list("A" * 4000)
+        for d, a_p in [(200, 600), (300, 600), (800, 1100)]:
+            seq2[d:d + 2] = list("GT")
+            seq2[a_p - 2:a_p] = list("AG")
+        fa2 = os.path.join(td, "pe_split_r2.fa")
+        open(fa2, "w").write(">chr1\n" + "".join(seq2) + "\n")
+        pysam.faidx(fa2)
+        u2 = os.path.join(td, "u2.bam"); b2 = os.path.join(td, "pe_split_r2.bam")
+        with pysam.AlignmentFile(u2, "wb", header=hdr) as out:
+            for i in range(25):
+                off = i % 5
+                r1 = pysam.AlignedSegment()
+                r1.query_name = f"isoA_{i}"; r1.query_sequence = "A" * (200 - off)
+                r1.flag = 0x1 | 0x2 | 0x20 | 0x40; r1.reference_id = 0; r1.reference_start = 150 + off
+                r1.next_reference_id = 0; r1.next_reference_start = 700; r1.template_length = 1100
+                r1.mapping_quality = 60; r1.cigar = [(0, 150 - off), (3, 300), (0, 50)]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * (200 - off))
+                r1.set_tag("XS", "+"); r1.set_tag("NM", 0); out.write(r1)
+                r2 = pysam.AlignedSegment()
+                r2.query_name = f"isoA_{i}"; r2.query_sequence = "A" * 200
+                r2.flag = 0x1 | 0x2 | 0x10 | 0x80; r2.reference_id = 0; r2.reference_start = 700
+                r2.next_reference_id = 0; r2.next_reference_start = 150 + off; r2.template_length = -1100
+                r2.mapping_quality = 60; r2.cigar = [(0, 100), (3, 300), (0, 100)]
+                r2.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                r2.set_tag("XS", "+"); r2.set_tag("NM", 0); out.write(r2)
+            for i in range(15):
+                gap_s = 1120 + i * 7
+                r1 = pysam.AlignedSegment()
+                r1.query_name = f"isoB_{i}"; r1.query_sequence = "A" * 200
+                r1.flag = 0x1 | 0x2 | 0x20 | 0x40; r1.reference_id = 0; r1.reference_start = 100
+                r1.next_reference_id = 0; r1.next_reference_start = 1100; r1.template_length = 1200
+                r1.mapping_quality = 60; r1.cigar = [(0, 100), (3, 400), (0, 100)]
+                r1.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                r1.set_tag("XS", "+"); r1.set_tag("NM", 0); out.write(r1)
+                r2 = pysam.AlignedSegment()
+                r2.query_name = f"isoB_{i}"; r2.query_sequence = "A" * 175
+                r2.flag = 0x1 | 0x2 | 0x10 | 0x80; r2.reference_id = 0; r2.reference_start = 1100
+                r2.next_reference_id = 0; r2.next_reference_start = 100; r2.template_length = -1200
+                r2.mapping_quality = 60; r2.cigar = [(0, gap_s - 1100), (3, 25), (0, 1300 - gap_s - 25)]
+                r2.query_qualities = pysam.qualitystring_to_array("I" * 175)
+                r2.set_tag("XS", "+"); r2.set_tag("NM", 0); out.write(r2)
+            # Single-record split (mate in another locus / absent from component): by_rec.size() == 1 must emit unpaired cleanly
+            for i in range(5):
+                gap_s = 1120 + i * 7
+                r_only = pysam.AlignedSegment()
+                r_only.query_name = f"solo_{i}"; r_only.query_sequence = "A" * 175
+                r_only.flag = 0x1 | 0x2 | 0x10 | 0x80; r_only.reference_id = 0; r_only.reference_start = 1100
+                r_only.next_reference_id = 0; r_only.next_reference_start = 3500; r_only.template_length = -2400
+                r_only.mapping_quality = 60; r_only.cigar = [(0, gap_s - 1100), (3, 25), (0, 1300 - gap_s - 25)]
+                r_only.query_qualities = pysam.qualitystring_to_array("I" * 175)
+                r_only.set_tag("XS", "+"); r_only.set_tag("NM", 0); out.write(r_only)
+        pysam.sort("-o", b2, u2); os.remove(u2)
+        txs2 = assemble_reference(b2, os.path.join(td, "pe_split_r2.gtf"), ref_fasta=fa2, threads=2)
+        chains2 = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in txs2}
+        assert chains2 == {((300, 601), (800, 1101)), ((200, 601), (800, 1101))}, f"Split R2 dropped isoform B: {chains2}"

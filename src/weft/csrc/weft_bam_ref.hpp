@@ -912,7 +912,8 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         uint8_t channel_id = 0;
     };
 
-    std::unordered_map<uint64_t, std::vector<std::tuple<std::vector<int>, const BamReadRec*, double>>> pe_groups;
+    using PeFrag = std::tuple<std::vector<int>, const BamReadRec*, double>;
+    std::unordered_map<uint64_t, std::vector<PeFrag>> pe_groups;
     std::vector<RawMeuRec> raw_meus;
     raw_meus.reserve(clean_reads.size());
     for (const auto& cf : clean_reads) {
@@ -929,45 +930,107 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                                 cf.r->cell_id, cf.r->umi_bits, cf.r->umi_len, sml, static_cast<uint8_t>(std::min<int>(254, 2 * cf.r->bam_idx))});
         }
     }
+    auto emit_unpaired = [&](const PeFrag& f) {
+        const auto* r0 = std::get<1>(f);
+        raw_meus.push_back({std::get<0>(f), {}, std::get<2>(f), r0->start, r0->end,
+                            r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false,
+                            static_cast<uint8_t>(std::min<int>(254, 2 * r0->bam_idx))});
+    };
     for (auto& kv : pe_groups) {
         auto& ml = kv.second;
         if (ml.size() == 1) {
-            const auto* r0 = std::get<1>(ml[0]);
-            raw_meus.push_back({std::move(std::get<0>(ml[0])), {}, std::get<2>(ml[0]), r0->start, r0->end,
-                                r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false, static_cast<uint8_t>(std::min<int>(254, 2 * r0->bam_idx))});
-        } else {
-            std::sort(ml.begin(), ml.end(), [](const auto& a, const auto& b) {
-                return std::get<0>(a).front() < std::get<0>(b).front();
-            });
-            const auto& p1 = std::get<0>(ml[0]);
-            const auto& p2 = std::get<0>(ml[1]);
-            const auto* r0 = std::get<1>(ml[0]);
-            const auto* r1 = std::get<1>(ml[1]);
-            double w_m = std::min(std::get<2>(ml[0]), std::get<2>(ml[1]));
-            int32_t sb = std::min(r0->start, r1->start);
-            int32_t eb = std::max(r0->end, r1->end);
-            float er = std::min(r0->err_rate, r1->err_rate);
-            uint32_t cid = r0->cell_id ? r0->cell_id : r1->cell_id;
-            uint64_t ub = r0->umi_len ? r0->umi_bits : r1->umi_bits;
-            uint8_t ul = r0->umi_len ? r0->umi_len : r1->umi_len;
-            if (p1.back() >= p2.front()) {
-                int jpos = -1;
-                for (size_t k_i = 0; k_i < p1.size(); ++k_i) if (p1[k_i] == p2.front()) { jpos = static_cast<int>(k_i); break; }
-                bool compat = (jpos >= 0);
-                if (compat) {
-                    for (size_t k_i = 0; k_i + static_cast<size_t>(jpos) < p1.size() && k_i < p2.size(); ++k_i)
-                        if (p1[static_cast<size_t>(jpos) + k_i] != p2[k_i]) { compat = false; break; }
+            emit_unpaired(ml[0]);
+            continue;
+        }
+        std::vector<const BamReadRec*> rec_ptrs;
+        std::vector<std::vector<PeFrag>> by_rec;
+        for (auto& item : ml) {
+            const BamReadRec* rp = std::get<1>(item);
+            size_t ridx = rec_ptrs.size();
+            for (size_t k = 0; k < rec_ptrs.size(); ++k) {
+                if (rec_ptrs[k] == rp) { ridx = k; break; }
+            }
+            if (ridx == rec_ptrs.size()) {
+                rec_ptrs.push_back(rp);
+                by_rec.emplace_back();
+            }
+            bool dup = false;
+            for (const auto& ex : by_rec[ridx]) {
+                if (std::get<0>(ex) == std::get<0>(item)) { dup = true; break; }
+            }
+            if (!dup) by_rec[ridx].push_back(std::move(item));
+        }
+        if (by_rec.size() != 2) {
+            for (const auto& grp : by_rec) {
+                for (const auto& item : grp) emit_unpaired(item);
+            }
+            continue;
+        }
+        size_t best_k[2] = {0, 0};
+        auto pair_better = [&](size_t i0, size_t j0, size_t bi0, size_t bj0) -> bool {
+            const auto& a = std::get<0>(by_rec[0][i0]);
+            const auto& b = std::get<0>(by_rec[1][j0]);
+            const auto& ba = std::get<0>(by_rec[0][bi0]);
+            const auto& bb = std::get<0>(by_rec[1][bj0]);
+            auto node_gap = [](const std::vector<int>& u, const std::vector<int>& v) -> int {
+                if (u.back() >= v.front() && v.back() >= u.front()) return 0;
+                return (u.back() < v.front()) ? (v.front() - u.back()) : (u.front() - v.back());
+            };
+            int g_cur = node_gap(a, b), g_bst = node_gap(ba, bb);
+            if (g_cur != g_bst) return g_cur < g_bst;
+            size_t l_cur = a.size() + b.size(), l_bst = ba.size() + bb.size();
+            if (l_cur != l_bst) return l_cur > l_bst;
+            const auto& c_lo = (a < b) ? a : b;
+            const auto& c_hi = (a < b) ? b : a;
+            const auto& b_lo = (ba < bb) ? ba : bb;
+            const auto& b_hi = (ba < bb) ? bb : ba;
+            if (c_lo != b_lo) return c_lo < b_lo;
+            return c_hi < b_hi;
+        };
+        for (size_t i0 = 0; i0 < by_rec[0].size(); ++i0) {
+            for (size_t j0 = 0; j0 < by_rec[1].size(); ++j0) {
+                if ((i0 != 0 || j0 != 0) && pair_better(i0, j0, best_k[0], best_k[1])) {
+                    best_k[0] = i0;
+                    best_k[1] = j0;
                 }
-                if (compat) {
-                    std::vector<int> comb(p1.begin(), p1.begin() + jpos);
-                    comb.insert(comb.end(), p2.begin(), p2.end());
-                    raw_meus.push_back({std::move(comb), {}, w_m, sb, eb, er, cid, ub, ul, false, static_cast<uint8_t>(std::min<int>(255, 2 * r0->bam_idx + 1))});
-                } else {
-                    raw_meus.push_back({p1, {}, std::get<2>(ml[0]), r0->start, r0->end, r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false, static_cast<uint8_t>(std::min<int>(254, 2 * r0->bam_idx))});
-                    raw_meus.push_back({p2, {}, std::get<2>(ml[1]), r1->start, r1->end, r1->err_rate, r1->cell_id, r1->umi_bits, r1->umi_len, false, static_cast<uint8_t>(std::min<int>(254, 2 * r1->bam_idx))});
-                }
+            }
+        }
+        const PeFrag* frag_a = &by_rec[0][best_k[0]];
+        const PeFrag* frag_b = &by_rec[1][best_k[1]];
+        if (std::get<0>(*frag_b) < std::get<0>(*frag_a)) std::swap(frag_a, frag_b);
+        const auto& p1 = std::get<0>(*frag_a);
+        const auto& p2 = std::get<0>(*frag_b);
+        const auto* r0 = std::get<1>(*frag_a);
+        const auto* r1 = std::get<1>(*frag_b);
+        double w_m = std::min(std::get<2>(*frag_a), std::get<2>(*frag_b));
+        int32_t sb = std::min(r0->start, r1->start);
+        int32_t eb = std::max(r0->end, r1->end);
+        float er = std::min(r0->err_rate, r1->err_rate);
+        uint32_t cid = r0->cell_id ? r0->cell_id : r1->cell_id;
+        uint64_t ub = r0->umi_len ? r0->umi_bits : r1->umi_bits;
+        uint8_t ul = r0->umi_len ? r0->umi_len : r1->umi_len;
+        if (p1.back() >= p2.front()) {
+            int jpos = -1;
+            for (size_t k_i = 0; k_i < p1.size(); ++k_i) if (p1[k_i] == p2.front()) { jpos = static_cast<int>(k_i); break; }
+            bool compat = (jpos >= 0);
+            if (compat) {
+                for (size_t k_i = 0; k_i + static_cast<size_t>(jpos) < p1.size() && k_i < p2.size(); ++k_i)
+                    if (p1[static_cast<size_t>(jpos) + k_i] != p2[k_i]) { compat = false; break; }
+            }
+            if (compat) {
+                std::vector<int> comb(p1.begin(), p1.begin() + jpos);
+                comb.insert(comb.end(), p2.begin(), p2.end());
+                raw_meus.push_back({std::move(comb), {}, w_m, sb, eb, er, cid, ub, ul, false, static_cast<uint8_t>(std::min<int>(255, 2 * r0->bam_idx + 1))});
             } else {
-                raw_meus.push_back({p1, p2, w_m, sb, eb, er, cid, ub, ul, false, static_cast<uint8_t>(std::min<int>(255, 2 * r0->bam_idx + 1))});
+                emit_unpaired(*frag_a);
+                emit_unpaired(*frag_b);
+            }
+        } else {
+            raw_meus.push_back({p1, p2, w_m, sb, eb, er, cid, ub, ul, false, static_cast<uint8_t>(std::min<int>(255, 2 * r0->bam_idx + 1))});
+        }
+        for (int g = 0; g < 2; ++g) {
+            for (size_t k = 0; k < by_rec[g].size(); ++k) {
+                if (k != best_k[g]) emit_unpaired(by_rec[g][k]);
             }
         }
     }
